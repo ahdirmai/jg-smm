@@ -40,6 +40,7 @@ Catatan infrastruktur `boxd` mengonfirmasi kepingan puzzle terakhir yang membuat
 | **06** | [`06-BOXD-INFRA-DEPLOYMENT-RUNBOOK.md`](./06-BOXD-INFRA-DEPLOYMENT-RUNBOOK.md) | Panduan teknis `boxd`: topologi VM, pembuatan Golden Snapshot, `nginx:8000` dispatch, aturan `pm2` + `.boxenv`, penanganan jebakan `boxd`, manajemen secret tanpa bocor ke log/chat, & estimasi kredit $150. |
 | **07** | [`boxd-recap-smm-migration.md`](./boxd-recap-smm-migration.md) | Catatan referensi infrastruktur `boxd` dari tim infra (pola mesin produksi eksisting, jebakan terverifikasi, aturan DNS Cloudflare, dan keamanan kredensial). |
 | **08** | [**08-MIGRATION-AUDIT-PLAN.md**](./08-MIGRATION-AUDIT-PLAN.md) | **Rencana Audit Hasil Implementasi & Migrasi (2-Gate Audit):** Daftar 7 *suspect hotspots* awal (`S1`–`S7`), matriks audit lokal Tahap A (`A1`–`A7`), matriks audit cloud `boxd` Tahap B (`B1`–`B6`), & kriteria *Go/No-Go*. |
+| **10** | [**10-PROXY-GHOST-INTEGRATION.md**](./10-PROXY-GHOST-INTEGRATION.md) | **Spesifikasi integrasi proxy Ghost Proxies:** format `pool_key` + placeholder `{account_id}` untuk sticky per akun, validasi key saat group dibuat, probe exit-IP, disiplin bandwidth (`BLOCK_MEDIA`), pengukuran byte per job, matriks verifikasi V1–V8, dan angka anggaran `dailyBudgetMb`. |
 
 ---
 
