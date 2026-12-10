@@ -144,10 +144,16 @@ func (h *ActionHandler) list(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusServiceUnavailable, "action service unavailable")
 	}
 
-	limit := 50
+	limit := service.DefaultActionListLimit
 	if raw := c.QueryParam("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
+		}
+	}
+	offset := 0
+	if raw := c.QueryParam("offset"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
 		}
 	}
 	var status *domain.JobStatus
@@ -159,7 +165,7 @@ func (h *ActionHandler) list(c echo.Context) error {
 		status = &st
 	}
 
-	views, err := h.actions.List(c.Request().Context(), status, limit)
+	views, err := h.actions.ListPage(c.Request().Context(), status, limit, offset)
 	if err != nil {
 		return actionError(err)
 	}

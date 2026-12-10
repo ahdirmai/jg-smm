@@ -161,7 +161,7 @@ WHERE status = 'PENDING';
 -- name: ListActionJobs :many
 SELECT *
 FROM action_job
-ORDER BY scheduled_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $1 OFFSET $2;
 
 -- name: ListActionJobsByStatus :many

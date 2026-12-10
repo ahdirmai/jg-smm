@@ -278,6 +278,59 @@ async function activateComposer(box: Locator): Promise<Locator> {
 }
 
 /**
+ * Minimal structural view of a DOM node so `extractYouTubeNodeText` stays
+ * self-contained for both browser `evaluate()` calls and Node unit tests
+ * (worker tsconfig compiles without the DOM lib).
+ */
+export interface YouTubeTextNode {
+  nodeType: number;
+  nodeValue?: string | null;
+  tagName?: string;
+  getAttribute?: (name: string) => string | null;
+  childNodes?: ArrayLike<unknown>;
+}
+
+/**
+ * Reconstruct visible text from a YouTube comment element (`#contenteditable-root`
+ * or `#content-text`). YouTube renders emojis as inline `<img alt="👍">` nodes
+ * which `innerText` and `textContent` silently drop, causing emoji comments to
+ * fail editor/feed verification even when they posted cleanly.
+ */
+export function extractYouTubeNodeText(root: YouTubeTextNode): string {
+  const walk = (node: YouTubeTextNode): string => {
+    if (node.nodeType === 3) return node.nodeValue ?? '';
+    if (node.nodeType !== 1) return '';
+    const tag = (node.tagName ?? '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE') return '';
+    if (tag === 'IMG') return node.getAttribute?.('alt') ?? '';
+    if (tag === 'BR') return '\n';
+    let out = '';
+    const children = node.childNodes;
+    if (children) {
+      for (let i = 0; i < children.length; i++) {
+        out += walk(children[i] as YouTubeTextNode);
+      }
+    }
+    if (tag === 'DIV' || tag === 'P') out += '\n';
+    return out;
+  };
+  return walk(root);
+}
+
+/**
+ * Normalise YouTube comment text for editor and rendered-feed comparisons:
+ * NFC-normalise, drop zero-width/variation-selector codepoints that editors or
+ * emoji `alt` attributes add/strip, and collapse whitespace.
+ */
+export function normaliseYouTubeText(text: string): string {
+  return text
+    .normalize('NFC')
+    .replace(/(?:\u200B|\u200C|\u200D|\uFE0E|\uFE0F|\uFEFF)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Type into YouTube's Polymer editor and report whether it took the text.
  *
  * `pressSequentially` was enough on a clean panel but lost focus on a busy
@@ -287,9 +340,32 @@ async function activateComposer(box: Locator): Promise<Locator> {
  * per-key focus. Raw `fill` is the last resort.
  */
 async function typeComment(page: Page, editor: Locator, text: string): Promise<boolean> {
-  const wanted = text.replace(/\s+/g, ' ').trim();
-  const read = async (): Promise<string> =>
-    (await editor.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  const wanted = normaliseYouTubeText(text);
+  const read = async (): Promise<string> => {
+    const raw = await editor
+      .evaluate((el) => {
+        const walk = (node: YouTubeTextNode): string => {
+          if (node.nodeType === 3) return node.nodeValue ?? '';
+          if (node.nodeType !== 1) return '';
+          const tag = (node.tagName ?? '').toUpperCase();
+          if (tag === 'SCRIPT' || tag === 'STYLE') return '';
+          if (tag === 'IMG') return node.getAttribute?.('alt') ?? '';
+          if (tag === 'BR') return '\n';
+          let out = '';
+          const children = node.childNodes;
+          if (children) {
+            for (let i = 0; i < children.length; i++) {
+              out += walk(children[i] as YouTubeTextNode);
+            }
+          }
+          if (tag === 'DIV' || tag === 'P') out += '\n';
+          return out;
+        };
+        return walk(el as unknown as YouTubeTextNode);
+      })
+      .catch(async () => editor.innerText().catch(() => ''));
+    return normaliseYouTubeText(raw);
+  };
 
   const clear = async (): Promise<void> => {
     await editor.click({ force: true, timeout: 5_000 }).catch(() => undefined);
@@ -320,11 +396,23 @@ async function typeComment(page: Page, editor: Locator, text: string): Promise<b
     if ((await read()) === wanted) return true;
   }
   await editor.fill(text, { timeout: 5_000 }).catch(() => undefined);
-  return (await read()) === wanted;
-}
-
-function normalise(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+  await sleep(150);
+  const got = await read();
+  if (got === wanted) return true;
+  const html = await editor
+    .evaluate((el) => (el as { innerHTML?: string }).innerHTML ?? '')
+    .catch(() => '');
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      ts: new Date().toISOString(),
+      msg: 'youtube typeComment mismatch',
+      wanted,
+      got,
+      html: html.slice(0, 500),
+    }),
+  );
+  return false;
 }
 
 /**
@@ -333,14 +421,35 @@ function normalise(text: string): string {
  * YouTube accepted and displayed the post.
  */
 async function renderedComment(page: Page, text: string): Promise<string | undefined> {
-  const want = normalise(text);
+  const want = normaliseYouTubeText(text);
   const deadline = Date.now() + COMMENT_VERIFY_MS;
   for (;;) {
     const seen = await page
       .locator('#content-text')
-      .evaluateAll((els) => els.map((e) => (e as { innerText?: string }).innerText ?? '').filter(Boolean))
+      .evaluateAll((els) => {
+        const walk = (node: YouTubeTextNode): string => {
+          if (node.nodeType === 3) return node.nodeValue ?? '';
+          if (node.nodeType !== 1) return '';
+          const tag = (node.tagName ?? '').toUpperCase();
+          if (tag === 'SCRIPT' || tag === 'STYLE') return '';
+          if (tag === 'IMG') return node.getAttribute?.('alt') ?? '';
+          if (tag === 'BR') return '\n';
+          let out = '';
+          const children = node.childNodes;
+          if (children) {
+            for (let i = 0; i < children.length; i++) {
+              out += walk(children[i] as YouTubeTextNode);
+            }
+          }
+          if (tag === 'DIV' || tag === 'P') out += '\n';
+          return out;
+        };
+        return els
+          .map((e) => walk(e as unknown as YouTubeTextNode))
+          .filter(Boolean);
+      })
       .catch(() => [] as string[]);
-    const hit = seen.find((t) => normalise(t).includes(want));
+    const hit = seen.find((t) => normaliseYouTubeText(t).includes(want));
     if (hit) return hit.trim();
     if (Date.now() >= deadline) return undefined;
     await sleep(COMMENT_POLL_MS);

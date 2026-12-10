@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ahdirmai/jg-smm/apps/api/internal/domain"
 	"github.com/ahdirmai/jg-smm/apps/api/internal/port"
@@ -87,6 +89,32 @@ func (l CommentLength) Valid() bool {
 	return l == CommentLengthShort || l == CommentLengthMedium || l == CommentLengthLong
 }
 
+// CommentStyle controls whether generated comments are text-only, text with
+// context-relevant emoticons, context-relevant emoticons only, or fire emoji
+// (🔥) only. Empty defaults to CommentStyleCommentOnly.
+type CommentStyle string
+
+const (
+	CommentStyleCommentOnly     CommentStyle = "comment_only"
+	CommentStyleCommentAndEmoji CommentStyle = "comment_emoji"
+	CommentStyleEmojiOnly       CommentStyle = "emoji_only"
+	CommentStyleFireOnly        CommentStyle = "fire_only"
+	CommentStyleRandom          CommentStyle = "random"
+)
+
+// Valid reports whether s is a known style.
+func (s CommentStyle) Valid() bool {
+	switch s {
+	case CommentStyleCommentOnly, CommentStyleCommentAndEmoji, CommentStyleEmojiOnly, CommentStyleFireOnly, CommentStyleRandom:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxCustomPromptLen caps the optional operator prompt passed to AI generation.
+const MaxCustomPromptLen = 500
+
 // ReplyContext identifies the comment a reply answers. The handle matters as
 // much as the text: the reply will tag that person (IG pre-fills the mention),
 // so the draft must read as addressed to them and must not repeat their handle
@@ -129,14 +157,17 @@ type GenerateInput struct {
 	// Length steers how long each comment is (short/medium/long). Empty means
 	// medium: a one-or-two sentence reply, the old behaviour.
 	Length CommentLength
+	// Style controls text vs emoticon composition (comment_only, comment_emoji,
+	// emoji_only, fire_only). Empty defaults to comment_only.
+	Style CommentStyle
+	// CustomPrompt is optional extra guidance from the operator to steer the
+	// generated comments or emoticons (capped at MaxCustomPromptLen runes).
+	CustomPrompt string
 }
 
 // Generate returns Count comment candidates. Every variant is distinct,
 // screened, and within the platform comment length cap.
 func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]string, error) {
-	if !g.llm.Available() {
-		return nil, fmt.Errorf("%w: AI generation is not configured", domain.ErrUnavailable)
-	}
 	if !in.Mode.Valid() {
 		return nil, fmt.Errorf("%w: mode must be support or counter, got %q", domain.ErrValidation, in.Mode)
 	}
@@ -152,11 +183,31 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 	if in.Length == "" {
 		in.Length = CommentLengthMedium
 	}
+	if in.Style != "" && !in.Style.Valid() {
+		return nil, fmt.Errorf("%w: style must be comment_only, comment_emoji, emoji_only, fire_only or random, got %q", domain.ErrValidation, in.Style)
+	}
+	if in.Style == "" {
+		in.Style = CommentStyleCommentOnly
+	}
+	customPrompt := strings.TrimSpace(in.CustomPrompt)
+	if utf8.RuneCountInString(customPrompt) > MaxCustomPromptLen {
+		return nil, fmt.Errorf("%w: custom prompt must be at most %d characters", domain.ErrValidation, MaxCustomPromptLen)
+	}
 	if in.Count < 1 {
 		in.Count = 1
 	}
 	if in.Count > MaxAICommentVariants {
 		in.Count = MaxAICommentVariants
+	}
+
+	// Fire-only mode needs no LLM round-trip: emit natural variations of 🔥
+	// (1-3 fire emojis) directly so every account gets an organic reaction.
+	if in.Style == CommentStyleFireOnly {
+		return generateFireOnly(in.Count), nil
+	}
+
+	if !g.llm.Available() {
+		return nil, fmt.Errorf("%w: AI generation is not configured", domain.ErrUnavailable)
 	}
 
 	lang := in.Language
@@ -173,24 +224,42 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 	// instead of the thread's general mood. The rest of the scraped comments
 	// stay in as background (what the room is saying), but the ask changes from
 	// "comment on this post" to "answer this person".
-	task := fmt.Sprintf(
-		"Write %d distinct comment candidate(s) for the post above. %s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the comment, no numbering. Reply with one comment per line and nothing else.",
-		in.Count, stance, lengthInstruction(in.Length),
-	)
-	target := ""
-	if in.ReplyTo != nil && strings.TrimSpace(in.ReplyTo.Text) != "" {
-		handle := strings.TrimPrefix(strings.TrimSpace(in.ReplyTo.Handle), "@")
-		target = fmt.Sprintf(
-			"\n\nYou are REPLYING to this specific comment by @%s:\n\"%s\"\n\nWrite %d repl(y/ies) that answer @%s directly: engage with the point they actually made, agree or push back on it. Do NOT write their handle or any @mention inside the text; the platform adds the tag automatically. Do not greet them by name. Do not repeat their comment back to them.",
-			handle,
-			truncateText(strings.TrimSpace(in.ReplyTo.Text), 600),
-			in.Count,
-			handle,
-		)
+	var task string
+	if in.Style == CommentStyleEmojiOnly {
+		if in.ReplyTo != nil && strings.TrimSpace(in.ReplyTo.Text) != "" {
+			handle := strings.TrimPrefix(strings.TrimSpace(in.ReplyTo.Handle), "@")
+			task = fmt.Sprintf(
+				"Write %d distinct emoji-only reply candidate(s) for the post above.\n\nYou are REPLYING to this specific comment by @%s:\n\"%s\"\n\n%s\nStyle: emojis only, no words, no letters, no numbers, no punctuation, no hashtags, no quotes, no numbering. Pick 1 to 4 random emojis per line that are relevant to the post and the comment being answered, varying the combinations across lines. Reply with one emoji-only reaction per line and nothing else.",
+				in.Count,
+				handle,
+				truncateText(strings.TrimSpace(in.ReplyTo.Text), 600),
+				stance,
+			)
+		} else {
+			task = fmt.Sprintf(
+				"Write %d distinct emoji-only comment candidate(s) for the post above. %s\nStyle: emojis only, no words, no letters, no numbers, no punctuation, no hashtags, no quotes, no numbering. Pick 1 to 4 random emojis per line that are relevant to the context and mood of the post, varying the combinations across lines. Reply with one emoji-only reaction per line and nothing else.",
+				in.Count, stance,
+			)
+		}
+	} else {
 		task = fmt.Sprintf(
-			"Write %d distinct reply candidate(s) for the post above.%s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the reply, no numbering. Reply with one reply per line and nothing else.",
-			in.Count, target, lengthInstruction(in.Length),
+			"Write %d distinct comment candidate(s) for the post above. %s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the comment, no numbering. Reply with one comment per line and nothing else.",
+			in.Count, stance, lengthInstruction(in.Length),
 		)
+		if in.ReplyTo != nil && strings.TrimSpace(in.ReplyTo.Text) != "" {
+			handle := strings.TrimPrefix(strings.TrimSpace(in.ReplyTo.Handle), "@")
+			target := fmt.Sprintf(
+				"\n\nYou are REPLYING to this specific comment by @%s:\n\"%s\"\n\nWrite %d repl(y/ies) that answer @%s directly: engage with the point they actually made, agree or push back on it. Do NOT write their handle or any @mention inside the text; the platform adds the tag automatically. Do not greet them by name. Do not repeat their comment back to them.",
+				handle,
+				truncateText(strings.TrimSpace(in.ReplyTo.Text), 600),
+				in.Count,
+				handle,
+			)
+			task = fmt.Sprintf(
+				"Write %d distinct reply candidate(s) for the post above.%s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the reply, no numbering. Reply with one reply per line and nothing else.",
+				in.Count, target, lengthInstruction(in.Length),
+			)
+		}
 	}
 	user := fmt.Sprintf(
 		"Post%s:\n%s\n\nExisting comments:\n%s\n\n%s",
@@ -199,10 +268,16 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 		truncateText(comments, 800),
 		task,
 	)
-	if lang == "id" {
-		user += "\nWrite in Bahasa Indonesia, casual and natural: everyday abbreviations and light slang are fine (e.g. 'nggak', 'bgt', 'sih', 'gimana', 'gw/aku' where it fits), but keep it readable."
+	if in.Style != CommentStyleEmojiOnly {
+		if lang == "id" {
+			user += "\nWrite in Bahasa Indonesia, casual and natural: everyday abbreviations and light slang are fine (e.g. 'nggak', 'bgt', 'sih', 'gimana', 'gw/aku' where it fits), but keep it readable."
+		}
+		user += "\n" + styleInstruction(in.Style)
 	}
 	user += "\n" + intensityInstruction(in.Intensity)
+	if customPrompt != "" {
+		user += "\nAdditional instructions from operator: " + customPrompt
+	}
 
 	system := "You write short social-media comments for a social media management team. " +
 		"You write as a supporter of H. Isam, Jhonlin Group and its subsidiaries: when the " +
@@ -302,6 +377,29 @@ func lengthInstruction(l CommentLength) string {
 	default:
 		return "medium: 1-2 sentences"
 	}
+}
+
+// styleInstruction turns the comment style into one prompt line for text modes.
+func styleInstruction(s CommentStyle) string {
+	switch s {
+	case CommentStyleCommentAndEmoji:
+		return "Style: include 1-3 random emojis that fit the context and tone of the post (place them naturally and vary the emojis across candidates)."
+	case CommentStyleRandom:
+		return "Style: randomly mix formats across candidates so the thread looks organic: some candidates should be text only (no emojis), some should be text combined with 1-3 random context-relevant emojis, and some should be context-relevant emojis only (1-4 emojis, no words)."
+	default:
+		return "Style: text only, do not include any emojis or emoticons."
+	}
+}
+
+var fireVariants = []string{"🔥", "🔥🔥", "🔥🔥🔥"}
+
+// generateFireOnly returns count fire-only comments with natural 1-3 🔥 variation.
+func generateFireOnly(count int) []string {
+	out := make([]string, count)
+	for i := range out {
+		out[i] = fireVariants[rand.IntN(len(fireVariants))]
+	}
+	return out
 }
 
 // intensityInstruction turns the 1-5 slider into one prompt line. The middle

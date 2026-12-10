@@ -275,11 +275,13 @@ type generateCommentRequest struct {
 		Handle string `json:"handle"`
 		Text   string `json:"text"`
 	} `json:"replyTo"`
-	Mode      string `json:"mode"`      // support | counter
-	Intensity int    `json:"intensity"` // 1-5 slider; 0 = medium (3)
-	Length    string `json:"length"`    // short | medium | long; empty = medium
-	Count     int    `json:"count"`
-	Language  string `json:"language"`
+	Mode         string `json:"mode"`         // support | counter
+	Intensity    int    `json:"intensity"`    // 1-5 slider; 0 = medium (3)
+	Length       string `json:"length"`       // short | medium | long; empty = medium
+	Style        string `json:"style"`        // comment_only | comment_emoji | emoji_only | fire_only | random; empty = comment_only
+	CustomPrompt string `json:"customPrompt"` // optional extra operator instructions for generation
+	Count        int    `json:"count"`
+	Language     string `json:"language"`
 }
 
 // generateComment drafts comment candidates from the scraped context. The
@@ -306,6 +308,8 @@ func (h *ScrapeHandler) generateComment(c echo.Context) error {
 		Language:         req.Language,
 		Intensity:        service.CommentIntensity(req.Intensity),
 		Length:           service.CommentLength(req.Length),
+		Style:            service.CommentStyle(req.Style),
+		CustomPrompt:     req.CustomPrompt,
 	})
 	if err != nil {
 		// scrapeError deliberately hides upstream detail on the wire (it can

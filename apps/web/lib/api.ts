@@ -417,6 +417,10 @@ export const api = {
     intensity?: number;
     // How long each comment is; empty = medium (the server default).
     length?: 'short' | 'medium' | 'long';
+    // Comment style: text only, text + context-relevant emoticon, emoticon only, fire only, or random mix.
+    style?: 'comment_only' | 'comment_emoji' | 'emoji_only' | 'fire_only' | 'random';
+    // Optional extra prompt/instructions from the operator to guide generation.
+    customPrompt?: string;
     count?: number;
     language?: string;
   }) =>
@@ -460,11 +464,20 @@ export const api = {
 
   // The queue (P3-13). Enqueue is intent only: account + permalink + type.
   // Comment text is composed server-side from templates, never sent here.
-  listActions: (status?: JobStatus, signal?: AbortSignal) =>
-    request<ActionJobList>(
-      `/api/actions${status ? `?status=${status}` : ''}`,
-      signal ? { signal } : undefined,
-    ),
+  listActions: (
+    status?: JobStatus,
+    options?: { limit?: number; offset?: number; signal?: AbortSignal },
+  ) => {
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (options?.limit && options.limit > 0) params.set('limit', String(options.limit));
+    if (options?.offset && options.offset > 0) params.set('offset', String(options.offset));
+    const qs = params.toString();
+    return request<ActionJobList>(
+      `/api/actions${qs ? `?${qs}` : ''}`,
+      options?.signal ? { signal: options.signal } : undefined,
+    );
+  },
   enqueueActions: (items: ActionItem[]) =>
     request<ActionJobList>('/api/actions', {
       method: 'POST',

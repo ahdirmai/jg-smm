@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ahdirmai/jg-smm/apps/api/internal/domain"
+	"github.com/ahdirmai/jg-smm/apps/api/internal/port"
 )
 
 // P3 action scheduler tests. The scheduler is policy: which jobs survive the
@@ -94,10 +95,12 @@ type schedLimits struct {
 	allow      bool
 	retryAfter time.Duration
 	err        error
+	accounts   []string
 	platforms  []string
 }
 
-func (l *schedLimits) Allow(_ context.Context, platform string, limit int, window time.Duration) (bool, time.Duration, error) {
+func (l *schedLimits) Allow(_ context.Context, accountID, platform string, limit int, window time.Duration) (bool, time.Duration, error) {
+	l.accounts = append(l.accounts, accountID)
 	l.platforms = append(l.platforms, platform)
 	if l.err != nil {
 		return false, 0, l.err
@@ -872,5 +875,211 @@ func TestActionSchedulerLikeCarriesNoTemplateID(t *testing.T) {
 	}
 	if len(tr.jobs) != 1 || tr.jobs[0].TemplateID != "" {
 		t.Fatalf("a like must carry no template id, got %+v", tr.jobs)
+	}
+}
+
+// Gate 2 (P3-10 / PRD F6.4) must scope the hourly budget to the job's account,
+// not globally across the platform.
+func TestActionSchedulerRateLimitPerAccount(t *testing.T) {
+	store := newFakeActionStore()
+	store.logByAttempt = map[string]domain.ActionLog{}
+	lm := &schedLimits{allow: true}
+	s := newSched(t, store, &schedCooldown{allow: true}, lm, &schedTransport{}, nil)
+	seedPending(store, "job-rl-acct")
+
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(lm.accounts) != 1 || lm.accounts[0] != "acct-1" {
+		t.Fatalf("rate limiter must be scoped to account acct-1, got %v", lm.accounts)
+	}
+	if len(lm.platforms) != 1 || lm.platforms[0] != "instagram" {
+		t.Fatalf("rate limiter must receive platform instagram, got %v", lm.platforms)
+	}
+}
+
+// In stateless pool mode, failing to lease a worker (all workers busy) must
+// requeue without burning cooldown, hourly rate limit, or per-account pace.
+func TestActionSchedulerPoolUnavailableDoesNotBurnGates(t *testing.T) {
+	store := newFakeActionStore()
+	store.logByAttempt = map[string]domain.ActionLog{}
+	cd := &schedCooldown{allow: true}
+	lm := &schedLimits{allow: true}
+	pool, _, _, _ := poolFixture(t, 0, nil)
+	now := time.Unix(2_000_000, 0).UTC()
+	s := NewActionScheduler(
+		store,
+		&schedAccounts{acc: poolAccount()},
+		&schedTargets{url: "https://instagram.com/p/x"},
+		nil, cd, lm, nil, nil, nil,
+		ActionSchedulerConfig{
+			TickBudget:  5,
+			Cooldown:    60 * time.Second,
+			AccountPace: 8 * time.Minute,
+			RateWindow:  time.Hour,
+			RateLimits:  map[string]int{"instagram": 30},
+			Clock:       func() time.Time { return now },
+			Pool:        pool,
+		},
+	)
+	seedPending(store, "job-pool-busy")
+
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if cd.calls != 0 || cd.paceCalls != 0 {
+		t.Fatalf("cooldown/pace gates must not be burned when no worker is available: calls=%d paceCalls=%d", cd.calls, cd.paceCalls)
+	}
+	if len(lm.accounts) != 0 {
+		t.Fatalf("rate limit budget must not be burned when no worker is available, got %v", lm.accounts)
+	}
+	if len(store.rescheduled) != 1 {
+		t.Fatalf("job must be rescheduled when pool is busy, got %d", len(store.rescheduled))
+	}
+}
+
+// If a gate refuses after a pool worker has been leased, the worker slot and
+// account lock must be released immediately so other jobs are not starved.
+func TestActionSchedulerPoolGateRefusalReleasesLease(t *testing.T) {
+	store := newFakeActionStore()
+	store.logByAttempt = map[string]domain.ActionLog{}
+	cd := &schedCooldown{allow: true}
+	lm := &schedLimits{allow: false, retryAfter: 10 * time.Minute}
+	pool, lock, slots, _ := poolFixture(t, 1, nil)
+	now := time.Unix(2_000_000, 0).UTC()
+	s := NewActionScheduler(
+		store,
+		&schedAccounts{acc: poolAccount()},
+		&schedTargets{url: "https://instagram.com/p/x"},
+		nil, cd, lm, nil, nil, nil,
+		ActionSchedulerConfig{
+			TickBudget:  5,
+			Cooldown:    60 * time.Second,
+			AccountPace: 8 * time.Minute,
+			RateWindow:  time.Hour,
+			RateLimits:  map[string]int{"instagram": 30},
+			Clock:       func() time.Time { return now },
+			Pool:        pool,
+		},
+	)
+	seedPending(store, "job-pool-refused")
+
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(lock.held) != 0 {
+		t.Fatalf("account lock must be released when a gate refuses, still held: %v", lock.held)
+	}
+	if len(slots.held) != 0 {
+		t.Fatalf("worker slot must be released when a gate refuses, still held: %v", slots.held)
+	}
+	if len(store.rescheduled) != 1 {
+		t.Fatalf("refused job must be rescheduled, got %d", len(store.rescheduled))
+	}
+}
+
+type multiSchedAccounts struct {
+	platform domain.Platform
+}
+
+func (a multiSchedAccounts) GetByID(_ context.Context, id string) (domain.Account, error) {
+	return domain.Account{ID: id, Platform: a.platform, Timezone: "Asia/Jakarta"}, nil
+}
+
+type noSweepActionStore struct {
+	*fakeActionStore
+}
+
+func (s *noSweepActionStore) SweepStaleRunningJobs(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
+
+// With 3 active pool workers and TickBudget=MaxInFlight=3, a 6-job batch runs
+// strictly 3 at a time: surplus jobs stay PENDING untouched while 3 are in
+// flight, and each completed job frees exactly 1 slot on the next tick.
+func TestActionSchedulerCapsBatchQueueToMaxInFlight(t *testing.T) {
+	base := newFakeActionStore()
+	base.logByAttempt = map[string]domain.ActionLog{}
+	store := &noSweepActionStore{fakeActionStore: base}
+	cd := &schedCooldown{allow: true}
+	lm := &schedLimits{allow: true}
+	pool, _, _, rpc := poolFixture(t, 3, &port.ProxySpec{Server: "http://proxy:8080"})
+	now := time.Unix(2_000_000, 0).UTC()
+	s := NewActionScheduler(
+		store,
+		multiSchedAccounts{platform: domain.PlatformInstagram},
+		&schedTargets{url: "https://instagram.com/p/x"},
+		nil, cd, lm, nil, nil, nil,
+		ActionSchedulerConfig{
+			TickBudget:  3,
+			MaxInFlight: 3,
+			Cooldown:    60 * time.Second,
+			AccountPace: 8 * time.Minute,
+			RateWindow:  time.Hour,
+			RateLimits:  map[string]int{"instagram": 30},
+			Clock:       func() time.Time { return now },
+			Pool:        pool,
+		},
+	)
+	for i := 1; i <= 6; i++ {
+		j := domain.ActionJob{
+			ID:          "job-" + itoa(i),
+			Type:        domain.JobTypeActionLike,
+			TargetID:    "target-1",
+			AccountID:   "acct-" + itoa(i),
+			Status:      domain.JobStatusPending,
+			ScheduledAt: now.Add(-time.Minute),
+		}
+		store.pending = append(store.pending, j)
+	}
+	finish := func(jobID string) {
+		for i := range store.pending {
+			if store.pending[i].ID == jobID {
+				store.pending[i].Status = domain.JobStatusSuccess
+			}
+		}
+		s.ReleaseJob(jobID)
+	}
+
+	// Tick 1: exactly 3 jobs dispatched, 3 stay PENDING untouched (not rescheduled).
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if len(rpc.sent) != 3 {
+		t.Fatalf("tick 1 dispatched %d jobs, want 3", len(rpc.sent))
+	}
+	if len(store.rescheduled) != 0 {
+		t.Fatalf("surplus jobs must stay untouched PENDING, got %d rescheduled", len(store.rescheduled))
+	}
+
+	// Tick 2 while all 3 are still running: dispatches 0.
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if len(rpc.sent) != 3 {
+		t.Fatalf("tick 2 dispatched extra jobs while 3 in flight: total=%d, want 3", len(rpc.sent))
+	}
+
+	// Finish 1 job -> Tick 3 dispatches exactly 1 more (total 4).
+	finish(rpc.sent[0].JobID)
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+	if len(rpc.sent) != 4 {
+		t.Fatalf("tick 3 total dispatched = %d, want 4", len(rpc.sent))
+	}
+
+	// Finish remaining 3 -> Tick 4 drains the final 2 (total 6).
+	finish(rpc.sent[1].JobID)
+	finish(rpc.sent[2].JobID)
+	finish(rpc.sent[3].JobID)
+	if err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("tick 4: %v", err)
+	}
+	if len(rpc.sent) != 6 {
+		t.Fatalf("tick 4 total dispatched = %d, want 6", len(rpc.sent))
+	}
+	if len(store.rescheduled) != 0 {
+		t.Fatalf("expected 0 reschedules across clean 3-at-a-time drain, got %d", len(store.rescheduled))
 	}
 }

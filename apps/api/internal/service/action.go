@@ -16,8 +16,16 @@ import (
 )
 
 // MaxActionBatch is the enqueue cap (P3-13 "queue 50"): one request may carry
-// up to this many intents, and the queue page shows the same window.
+// up to this many intents.
 const MaxActionBatch = 50
+
+// DefaultActionListLimit and MaxActionListLimit bound queue history reads
+// (GET /api/actions). Kept separate from MaxActionBatch so one 50-job enqueue
+// does not push every earlier batch off the Job queue page.
+const (
+	DefaultActionListLimit = 200
+	MaxActionListLimit     = 500
+)
 
 // Runner text is one line by construction: the worker types it with
 // pressSequentially, and a newline there is an Enter keypress — the comment is
@@ -519,16 +527,29 @@ func (s *ActionService) CancelPendingNow(ctx context.Context) (int, error) {
 // List returns the queue newest-first with each job's latest attempt verdict.
 // One batched log query keeps a page at two queries, not N+1.
 func (s *ActionService) List(ctx context.Context, status *domain.JobStatus, limit int) ([]ActionView, error) {
-	if limit <= 0 || limit > MaxActionBatch {
-		limit = MaxActionBatch
+	return s.ListPage(ctx, status, limit, 0)
+}
+
+// ListPage returns one page of the queue newest-first with each job's latest
+// attempt verdict. Limit defaults to DefaultActionListLimit and caps at
+// MaxActionListLimit (matching the repository's pageBounds ceiling).
+func (s *ActionService) ListPage(ctx context.Context, status *domain.JobStatus, limit, offset int) ([]ActionView, error) {
+	if limit <= 0 {
+		limit = DefaultActionListLimit
+	}
+	if limit > MaxActionListLimit {
+		limit = MaxActionListLimit
+	}
+	if offset < 0 {
+		offset = 0
 	}
 
 	var jobs []domain.ActionJob
 	var err error
 	if status != nil && *status != "" {
-		jobs, err = s.actions.ListActionJobsByStatus(ctx, *status, &limit, nil)
+		jobs, err = s.actions.ListActionJobsByStatus(ctx, *status, &limit, &offset)
 	} else {
-		jobs, err = s.actions.ListActionJobs(ctx, &limit, nil)
+		jobs, err = s.actions.ListActionJobs(ctx, &limit, &offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list action jobs: %w", err)

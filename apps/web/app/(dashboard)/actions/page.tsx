@@ -105,7 +105,19 @@ function stageReached(status: JobStatus): number {
 export default function ActionsPage() {
   const { accounts } = useAccounts();
   const { containers } = useContainers();
-  const { actions, loading, error, retry, retryFailed, runPendingNow, cancel, cancelPendingNow } = useActions();
+  const {
+    actions,
+    loading,
+    loadingMore,
+    hasMore,
+    error,
+    loadMore,
+    retry,
+    retryFailed,
+    runPendingNow,
+    cancel,
+    cancelPendingNow,
+  } = useActions();
   const [tab, setTab] = useState<'create' | 'scrape' | 'queue'>('create');
 
   const formRef = useRef<NewActionFormHandle>(null);
@@ -750,6 +762,19 @@ export default function ActionsPage() {
               </div>
             </div>
           )}
+          {hasMore ? (
+            <div className="flex justify-center pt-1">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? <Loader2 className="size-3.5 animate-spin" /> : <History className="size-3.5" />}
+                {loadingMore ? 'Loading older jobs…' : `Load older jobs (${actions.length} shown)`}
+              </Button>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
       </div>

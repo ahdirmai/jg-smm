@@ -12,10 +12,10 @@ import (
 )
 
 // RateLimiter implements port.RateLimiter on Redis with a fixed-window counter:
-// INCR a per-(platform, window) key, and EXPIRE it when the counter is new. A
-// fixed window can overspend by at most `limit` once, at a boundary rollover —
-// acceptable for a self-hosted tool whose goal is keeping a session well under
-// a platform's tolerance, not metering to the unit.
+// INCR a per-(account, platform, window) key, and EXPIRE it when the counter is
+// new. A fixed window can overspend by at most `limit` once, at a boundary
+// rollover — acceptable for a self-hosted tool whose goal is keeping each
+// account session well under a platform's tolerance, not metering to the unit.
 type RateLimiter struct {
 	client    *redis.Client
 	keyPrefix string
@@ -52,11 +52,14 @@ end
 return {1, 0}
 `)
 
-// Allow takes one unit from the platform's budget. The script is atomic, so two
-// schedulers racing on the same platform cannot both take the last unit; the
-// EXPIRE is only set on the first admitted unit so the window is anchored to
-// the first action, not refreshed by every later one.
-func (r *RateLimiter) Allow(ctx context.Context, platform string, limit int, window time.Duration) (bool, time.Duration, error) {
+// Allow takes one unit from the account's hourly budget on the platform. The
+// script is atomic, so two schedulers racing on the same account cannot both
+// take the last unit; the EXPIRE is only set on the first admitted unit so the
+// window is anchored to the first action, not refreshed by every later one.
+func (r *RateLimiter) Allow(ctx context.Context, accountID, platform string, limit int, window time.Duration) (bool, time.Duration, error) {
+	if accountID == "" {
+		return false, 0, fmt.Errorf("ratelimit: accountID is required")
+	}
 	if platform == "" {
 		return false, 0, fmt.Errorf("ratelimit: platform is required")
 	}
@@ -68,7 +71,7 @@ func (r *RateLimiter) Allow(ctx context.Context, platform string, limit int, win
 	if window <= 0 {
 		return false, 0, fmt.Errorf("ratelimit: window must be positive, got %s", window)
 	}
-	key := r.key(platform, window)
+	key := r.key(accountID, platform, window)
 	res, err := allowScript.Run(ctx, r.client, []string{key}, int(window.Seconds()), limit).Slice()
 	if err != nil {
 		return false, 0, fmt.Errorf("ratelimit.Allow %s: %w", key, err)
@@ -86,13 +89,13 @@ func (r *RateLimiter) Allow(ctx context.Context, platform string, limit int, win
 	return false, time.Duration(seconds) * time.Second, nil
 }
 
-// key is stable per (prefix, platform, window): the window is quantised to the
-// hour so an hourly budget is one counter, and the platform keeps its own
-// counter — the limits are platform policy, never global.
-func (r *RateLimiter) key(platform string, window time.Duration) string {
+// key is stable per (prefix, account, platform, window): the window is
+// quantised to the hour so an hourly budget is one counter per account per
+// platform (PRD F6.4: IG 30/hr/account, Threads 15/hr/account).
+func (r *RateLimiter) key(accountID, platform string, window time.Duration) string {
 	hours := int64(window / time.Hour)
 	if hours < 1 {
 		hours = 1
 	}
-	return r.keyPrefix + ":" + platform + ":" + strconv.FormatInt(hours, 10) + "h"
+	return r.keyPrefix + ":" + accountID + ":" + platform + ":" + strconv.FormatInt(hours, 10) + "h"
 }

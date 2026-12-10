@@ -43,7 +43,7 @@ func TestRateLimiterAllowsUpToLimit(t *testing.T) {
 
 	// A budget of 3 admits exactly 3, then refuses.
 	for i := 1; i <= 3; i++ {
-		ok, _, err := lim.Allow(ctx, "instagram", 3, time.Hour)
+		ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 3, time.Hour)
 		if err != nil {
 			t.Fatalf("allow %d: %v", i, err)
 		}
@@ -51,7 +51,7 @@ func TestRateLimiterAllowsUpToLimit(t *testing.T) {
 			t.Fatalf("unit %d of a budget of 3 must be allowed", i)
 		}
 	}
-	ok, retryAfter, err := lim.Allow(ctx, "instagram", 3, time.Hour)
+	ok, retryAfter, err := lim.Allow(ctx, "acct-1", "instagram", 3, time.Hour)
 	if err != nil {
 		t.Fatalf("allow over: %v", err)
 	}
@@ -70,15 +70,15 @@ func TestRateLimiterRefusalsDoNotConsumeBudget(t *testing.T) {
 	lim := newTestLimiter(t)
 	ctx := context.Background()
 
-	if ok, _, err := lim.Allow(ctx, "instagram", 1, time.Hour); err != nil || !ok {
+	if ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 1, time.Hour); err != nil || !ok {
 		t.Fatalf("first unit: ok=%v err=%v", ok, err)
 	}
 	for i := 0; i < 5; i++ {
-		if ok, _, err := lim.Allow(ctx, "instagram", 1, time.Hour); err != nil || ok {
+		if ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 1, time.Hour); err != nil || ok {
 			t.Fatalf("refusal %d: ok=%v err=%v", i, ok, err)
 		}
 	}
-	n, err := lim.client.Get(ctx, lim.key("instagram", time.Hour)).Int()
+	n, err := lim.client.Get(ctx, lim.key("acct-1", "instagram", time.Hour)).Int()
 	if err != nil {
 		t.Fatalf("read counter: %v", err)
 	}
@@ -91,20 +91,41 @@ func TestRateLimiterPlatformsIndependent(t *testing.T) {
 	lim := newTestLimiter(t)
 	ctx := context.Background()
 
-	// Drain the whole Threads budget.
+	// Drain the whole Threads budget for acct-1.
 	for i := 0; i < 2; i++ {
-		if ok, _, err := lim.Allow(ctx, "threads", 2, time.Hour); err != nil || !ok {
+		if ok, _, err := lim.Allow(ctx, "acct-1", "threads", 2, time.Hour); err != nil || !ok {
 			t.Fatalf("threads unit %d: ok=%v err=%v", i, ok, err)
 		}
 	}
-	// Threads is spent but Instagram is untouched: the limit is platform policy.
-	ok, _, err := lim.Allow(ctx, "instagram", 2, time.Hour)
+	// Threads is spent but Instagram is untouched.
+	ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 2, time.Hour)
 	if err != nil || !ok {
 		t.Fatalf("instagram must be unaffected by the threads budget: ok=%v err=%v", ok, err)
 	}
-	ok, _, err = lim.Allow(ctx, "threads", 2, time.Hour)
+	ok, _, err = lim.Allow(ctx, "acct-1", "threads", 2, time.Hour)
 	if err != nil || ok {
 		t.Fatalf("threads must still be spent: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestRateLimiterAccountsIndependent(t *testing.T) {
+	lim := newTestLimiter(t)
+	ctx := context.Background()
+
+	// Drain acct-1's Instagram budget completely.
+	for i := 0; i < 2; i++ {
+		if ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 2, time.Hour); err != nil || !ok {
+			t.Fatalf("acct-1 unit %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	// acct-2 on Instagram has its own independent per-account budget (PRD F6.4).
+	ok, _, err := lim.Allow(ctx, "acct-2", "instagram", 2, time.Hour)
+	if err != nil || !ok {
+		t.Fatalf("acct-2 must be unaffected by acct-1's budget: ok=%v err=%v", ok, err)
+	}
+	ok, _, err = lim.Allow(ctx, "acct-1", "instagram", 2, time.Hour)
+	if err != nil || ok {
+		t.Fatalf("acct-1 must still be spent: ok=%v err=%v", ok, err)
 	}
 }
 
@@ -114,14 +135,14 @@ func TestRateLimiterWindowExpires(t *testing.T) {
 
 	// A short window proves the budget actually resets. Redis floors TTLs at
 	// 1s, so the test works in whole seconds.
-	if ok, _, err := lim.Allow(ctx, "threads", 1, time.Second); err != nil || !ok {
+	if ok, _, err := lim.Allow(ctx, "acct-1", "threads", 1, time.Second); err != nil || !ok {
 		t.Fatalf("first allow: ok=%v err=%v", ok, err)
 	}
-	if ok, _, err := lim.Allow(ctx, "threads", 1, time.Second); err != nil || ok {
+	if ok, _, err := lim.Allow(ctx, "acct-1", "threads", 1, time.Second); err != nil || ok {
 		t.Fatalf("second allow must be refused: ok=%v err=%v", ok, err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	ok, _, err := lim.Allow(ctx, "threads", 1, time.Second)
+	ok, _, err := lim.Allow(ctx, "acct-1", "threads", 1, time.Second)
 	if err != nil || !ok {
 		t.Fatalf("the budget must reset after the window: ok=%v err=%v", ok, err)
 	}
@@ -131,7 +152,7 @@ func TestRateLimiterZeroLimitRefuses(t *testing.T) {
 	lim := newTestLimiter(t)
 	ctx := context.Background()
 	// A zero limit means "no budget" (platform disabled), not "unlimited".
-	ok, _, err := lim.Allow(ctx, "instagram", 0, time.Hour)
+	ok, _, err := lim.Allow(ctx, "acct-1", "instagram", 0, time.Hour)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -143,10 +164,13 @@ func TestRateLimiterZeroLimitRefuses(t *testing.T) {
 func TestRateLimiterInvalidInput(t *testing.T) {
 	lim := newTestLimiter(t)
 	ctx := context.Background()
-	if _, _, err := lim.Allow(ctx, "", 5, time.Hour); err == nil {
+	if _, _, err := lim.Allow(ctx, "", "instagram", 5, time.Hour); err == nil {
+		t.Error("expected error for empty accountID")
+	}
+	if _, _, err := lim.Allow(ctx, "acct-1", "", 5, time.Hour); err == nil {
 		t.Error("expected error for empty platform")
 	}
-	if _, _, err := lim.Allow(ctx, "instagram", 5, 0); err == nil {
+	if _, _, err := lim.Allow(ctx, "acct-1", "instagram", 5, 0); err == nil {
 		t.Error("expected error for zero window")
 	}
 }

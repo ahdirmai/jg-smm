@@ -7,11 +7,17 @@ import { subscribeStream } from '@smm/shared';
 import { SSE_URL, api, type ActionItem, type ActionJob, type JobStatus } from '../api';
 
 
+const PAGE_SIZE = 200;
+const MAX_PAGE_SIZE = 500;
+
 export type ActionsState = {
   actions: ActionJob[];
   loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
   error: string | null;
   refresh: () => void;
+  loadMore: () => Promise<void>;
   enqueue: (items: ActionItem[]) => Promise<void>;
   retry: (jobId: string) => Promise<void>;
   retryFailed: () => Promise<{ requeued: number; failed: number; skippedOld: number }>;
@@ -30,15 +36,21 @@ export type ActionsState = {
 export function useActions(status?: JobStatus): ActionsState {
   const [actions, setActions] = useState<ActionJob[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seq = useRef(0);
+  const loadedCount = useRef(PAGE_SIZE);
 
   const refresh = useCallback(async () => {
     const id = ++seq.current;
+    const targetLimit = Math.min(Math.max(PAGE_SIZE, loadedCount.current), MAX_PAGE_SIZE);
     try {
-      const list = await api.listActions(status);
+      const list = await api.listActions(status, { limit: targetLimit, offset: 0 });
       if (id === seq.current) {
-        setActions(list.actions ?? []);
+        const rows = list.actions ?? [];
+        setActions(rows);
+        setHasMore(rows.length >= targetLimit);
         setError(null);
       }
     } catch (err) {
@@ -49,6 +61,36 @@ export function useActions(status?: JobStatus): ActionsState {
       if (id === seq.current) setLoading(false);
     }
   }, [status]);
+
+  const loadMore = useCallback(async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    const id = ++seq.current;
+    try {
+      const offset = actions.length;
+      const list = await api.listActions(status, { limit: PAGE_SIZE, offset });
+      if (id === seq.current) {
+        const next = list.actions ?? [];
+        setActions((prev) => {
+          const seen = new Set(prev.map((j) => j.id));
+          const merged = [...prev];
+          for (const j of next) {
+            if (!seen.has(j.id)) merged.push(j);
+          }
+          loadedCount.current = merged.length;
+          return merged;
+        });
+        setHasMore(next.length >= PAGE_SIZE);
+        setError(null);
+      }
+    } catch (err) {
+      if (id === seq.current) {
+        setError(err instanceof Error ? err.message : 'Failed to load older actions');
+      }
+    } finally {
+      if (id === seq.current) setLoadingMore(false);
+    }
+  }, [actions.length, loadingMore, status]);
 
   useEffect(() => {
     void refresh();
@@ -142,8 +184,11 @@ export function useActions(status?: JobStatus): ActionsState {
   return {
     actions,
     loading,
+    loadingMore,
+    hasMore,
     error,
     refresh,
+    loadMore,
     enqueue,
     retry,
     retryFailed,

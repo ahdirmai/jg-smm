@@ -537,7 +537,8 @@ func main() {
 				// rules the pick is.
 				repository.NewTemplateRepo(pg.Queries()),
 				service.ActionSchedulerConfig{
-					TickBudget:  cfg.ActionBatchParallelism * 10,
+					TickBudget:  cfg.ActionBatchParallelism,
+					MaxInFlight: cfg.ActionBatchParallelism,
 					Cooldown:    time.Duration(cfg.ActionCooldownSeconds) * time.Second,
 					AccountPace: time.Duration(cfg.ActionAccountPaceSeconds) * time.Second,
 					RateWindow:  time.Hour,

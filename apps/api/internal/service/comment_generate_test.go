@@ -203,3 +203,146 @@ func TestGenerateNormalisesDashesInOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateStyleShapesPrompt(t *testing.T) {
+	cases := []struct {
+		name   string
+		style  CommentStyle
+		reply  *ReplyContext
+		want   []string
+		absent []string
+	}{
+		{
+			name:   "default is comment_only",
+			style:  "",
+			want:   []string{"text only, do not include any emojis"},
+			absent: []string{"include 1-3 random emojis", "emojis only"},
+		},
+		{
+			name:   "explicit comment_only",
+			style:  CommentStyleCommentOnly,
+			want:   []string{"text only, do not include any emojis"},
+			absent: []string{"include 1-3 random emojis", "emojis only"},
+		},
+		{
+			name:   "comment_emoji asks for context-relevant emojis",
+			style:  CommentStyleCommentAndEmoji,
+			want:   []string{"include 1-3 random emojis", "fit the context and tone"},
+			absent: []string{"do not include any emojis", "emojis only"},
+		},
+		{
+			name:   "emoji_only asks for emojis only without sentence length",
+			style:  CommentStyleEmojiOnly,
+			want:   []string{"emoji-only comment candidate", "emojis only, no words", "relevant to the context"},
+			absent: []string{"1-2 sentences", "Write in Bahasa Indonesia"},
+		},
+		{
+			name:   "emoji_only reply references reply target",
+			style:  CommentStyleEmojiOnly,
+			reply:  &ReplyContext{Handle: "budi", Text: "Mantap banget"},
+			want:   []string{"emoji-only reply candidate", "@budi", "Mantap banget", "emojis only, no words"},
+			absent: []string{"1-2 sentences"},
+		},
+		{
+			name:   "random mixes text, text+emoji, and emoji-only",
+			style:  CommentStyleRandom,
+			want:   []string{"randomly mix formats", "text only (no emojis)", "context-relevant emojis", "emojis only"},
+			absent: []string{"do not include any emojis"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &capturingLLM{}
+			g := NewCommentGenerator(c, nil, nil)
+			if _, err := g.Generate(context.Background(), GenerateInput{
+				PostText: "a post",
+				ReplyTo:  tc.reply,
+				Mode:     CommentModeSupport,
+				Count:    2,
+				Style:    tc.style,
+			}); err != nil {
+				t.Fatalf("Generate(style=%q): %v", tc.style, err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(c.user, w) {
+					t.Errorf("style=%q: prompt missing %q\nprompt: %s", tc.style, w, c.user)
+				}
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(c.user, a) {
+					t.Errorf("style=%q: prompt must not contain %q\nprompt: %s", tc.style, a, c.user)
+				}
+			}
+		})
+	}
+}
+
+type unavailableLLM struct{}
+
+func (u *unavailableLLM) Available() bool { return false }
+func (u *unavailableLLM) Complete(_ context.Context, _, _ string, _ float64, _ int) (string, error) {
+	return "", errors.New("should not be called")
+}
+
+func TestGenerateFireOnlyProducesFireWithoutLLM(t *testing.T) {
+	g := NewCommentGenerator(&unavailableLLM{}, nil, nil)
+	got, err := g.Generate(context.Background(), GenerateInput{
+		PostText: "a post",
+		Mode:     CommentModeSupport,
+		Count:    10,
+		Style:    CommentStyleFireOnly,
+	})
+	if err != nil {
+		t.Fatalf("Generate(fire_only): %v", err)
+	}
+	if len(got) != 10 {
+		t.Fatalf("want 10 candidates, got %d", len(got))
+	}
+	for i, s := range got {
+		if s != "🔥" && s != "🔥🔥" && s != "🔥🔥🔥" {
+			t.Errorf("candidate[%d] = %q, want fire emoji only", i, s)
+		}
+	}
+}
+
+func TestGenerateRejectsUnknownStyle(t *testing.T) {
+	g := NewCommentGenerator(&capturingLLM{}, nil, nil)
+	_, err := g.Generate(context.Background(), GenerateInput{
+		PostText: "a post",
+		Mode:     CommentModeSupport,
+		Count:    1,
+		Style:    "stickers",
+	})
+	if !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("want ErrValidation, got %v", err)
+	}
+}
+
+func TestGenerateCustomPromptIncludedAndValidated(t *testing.T) {
+	c := &capturingLLM{}
+	g := NewCommentGenerator(c, nil, nil)
+	if _, err := g.Generate(context.Background(), GenerateInput{
+		PostText:     "a post",
+		Mode:         CommentModeSupport,
+		Count:        1,
+		CustomPrompt: "  fokus ke kualitas produknya  ",
+	}); err != nil {
+		t.Fatalf("Generate with custom prompt: %v", err)
+	}
+	if !strings.Contains(c.user, "Additional instructions from operator: fokus ke kualitas produknya") {
+		t.Errorf("prompt missing custom instructions:\n%s", c.user)
+	}
+
+	// Oversized custom prompt is rejected.
+	tooLong := strings.Repeat("a", MaxCustomPromptLen+1)
+	_, err := g.Generate(context.Background(), GenerateInput{
+		PostText:     "a post",
+		Mode:         CommentModeSupport,
+		Count:        1,
+		CustomPrompt: tooLong,
+	})
+	if !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("oversized custom prompt: want ErrValidation, got %v", err)
+	}
+}

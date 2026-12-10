@@ -23,6 +23,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Textarea,
   cn,
 } from '@smm/ui';
 import {
@@ -85,6 +86,9 @@ const INTENSITY_LABELS: Record<number, string> = {
 };
 // How long each generated comment is; empty on the wire = medium.
 type CommentLength = 'short' | 'medium' | 'long';
+// Comment style: comment only, comment + random context emoticon, emoticon only, fire only, or random mix.
+type CommentStyle = 'comment_only' | 'comment_emoji' | 'emoji_only' | 'fire_only' | 'random';
+const MAX_CUSTOM_PROMPT_LEN = 500;
 
 /**
  * Metrics arrive as raw Apify keys (`likeCount`, `playCount`, `views` …) with
@@ -218,6 +222,10 @@ export const NewActionForm = forwardRef<
   const [intensity, setIntensity] = useState<number>(INTENSITY_DEFAULT);
   // How long each draft is; medium is the server default.
   const [length, setLength] = useState<CommentLength>('medium');
+  // Emoticon/text composition style; comment_only is the server default.
+  const [commentStyle, setCommentStyle] = useState<CommentStyle>('comment_only');
+  // Optional extra prompt instructions to steer AI comment generation.
+  const [customPrompt, setCustomPrompt] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   // Accounts grouped by the worker's location (city; region fallback,
@@ -374,6 +382,8 @@ export const NewActionForm = forwardRef<
         mode: aiMode,
         intensity,
         length,
+        style: commentStyle,
+        ...(customPrompt.trim() ? { customPrompt: customPrompt.trim() } : {}),
         count: want,
       });
       // Every press of AI generate is an explicit request for new drafts, so the
@@ -961,13 +971,29 @@ export const NewActionForm = forwardRef<
                   </Button>
 
                   {aiOpen ? (
-                    <div className="mt-2 space-y-2 rounded-xl border border-border/60 bg-background/50 p-2.5">
+                    <div className="mt-2 space-y-2.5 rounded-xl border border-border/60 bg-background/50 p-2.5">
                       <div className="flex flex-wrap items-center gap-2">
+                        <Select
+                          value={commentStyle}
+                          onValueChange={(v) => setCommentStyle(v as CommentStyle)}
+                        >
+                          <SelectTrigger className="w-44" aria-label="Comment style">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="random">Random (mix)</SelectItem>
+                            <SelectItem value="comment_only">Comment only</SelectItem>
+                            <SelectItem value="comment_emoji">Comment + emoticon</SelectItem>
+                            <SelectItem value="emoji_only">Emoticon only</SelectItem>
+                            <SelectItem value="fire_only">Fire only (🔥)</SelectItem>
+                          </SelectContent>
+                        </Select>
                         <Select
                           value={aiMode}
                           onValueChange={(v) => setAiMode(v as 'support' | 'counter')}
+                          disabled={commentStyle === 'fire_only'}
                         >
-                          <SelectTrigger className="w-32" aria-label="AI mode">
+                          <SelectTrigger className="w-28" aria-label="AI mode">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -978,6 +1004,7 @@ export const NewActionForm = forwardRef<
                         <Select
                           value={length}
                           onValueChange={(v) => setLength(v as CommentLength)}
+                          disabled={commentStyle === 'emoji_only' || commentStyle === 'fire_only'}
                         >
                           <SelectTrigger className="w-24" aria-label="Comment length">
                             <SelectValue />
@@ -996,7 +1023,8 @@ export const NewActionForm = forwardRef<
                             step={1}
                             value={intensity}
                             onChange={(e) => setIntensity(Number(e.target.value))}
-                            className="h-2 w-24 cursor-pointer accent-primary"
+                            disabled={commentStyle === 'fire_only'}
+                            className="h-2 w-24 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
                             aria-label="Comment intensity"
                           />
                           <span
@@ -1023,6 +1051,30 @@ export const NewActionForm = forwardRef<
                                   selectedAccounts.length === 1 ? '' : 's'
                                 }`}
                         </Button>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor="ai-custom-prompt" className="text-xs">
+                            Custom prompt (optional)
+                          </Label>
+                          <span className="text-[11px] tabular-nums text-muted-foreground">
+                            {customPrompt.length}/{MAX_CUSTOM_PROMPT_LEN}
+                          </span>
+                        </div>
+                        <Textarea
+                          id="ai-custom-prompt"
+                          rows={2}
+                          maxLength={MAX_CUSTOM_PROMPT_LEN}
+                          value={customPrompt}
+                          onChange={(e) => setCustomPrompt(e.target.value)}
+                          disabled={commentStyle === 'fire_only'}
+                          placeholder={
+                            commentStyle === 'fire_only'
+                              ? 'Fire only generates 🔥 variations directly without a prompt.'
+                              : 'e.g. Fokus ke kualitas produknya, pakai gaya santai, atau singgung promo...'
+                          }
+                          className="text-xs"
+                        />
                       </div>
                       <p className="text-[11px] leading-5 text-muted-foreground">
                         Drafts replace the current bodies for every selected account. Review before

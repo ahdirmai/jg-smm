@@ -18,7 +18,10 @@ import {
 import {
   canonicalYouTubeUrl,
   COMMENT_SUBMIT_SELECTOR,
+  extractYouTubeNodeText,
+  normaliseYouTubeText,
   SHORTS_COMMENTS_BUTTON_SELECTOR,
+  type YouTubeTextNode,
 } from '../platforms/youtube.js';
 
 test('parsePlatforms filters unknown values and falls back on empty', () => {
@@ -221,4 +224,41 @@ test('YouTube Shorts selectors cover both English and Indonesian (id-ID) UI labe
   assert.match(COMMENT_SUBMIT_SELECTOR, /#submit-button/);
   assert.match(COMMENT_SUBMIT_SELECTOR, /Comment/);
   assert.match(COMMENT_SUBMIT_SELECTOR, /Komentar/);
+});
+
+test('extractYouTubeNodeText preserves inline emoji <img alt> elements and normalises variation/zero-width chars', () => {
+  const txt = (v: string): YouTubeTextNode => ({ nodeType: 3, nodeValue: v });
+  const img = (alt: string): YouTubeTextNode => ({
+    nodeType: 1,
+    tagName: 'IMG',
+    getAttribute: (name) => (name === 'alt' ? alt : null),
+  });
+  const el = (tagName: string, childNodes: YouTubeTextNode[]): YouTubeTextNode => ({
+    nodeType: 1,
+    tagName,
+    childNodes,
+  });
+
+  // Matches YouTube's live `#content-text` DOM: emojis become `<img alt="...">`.
+  const rendered = el('SPAN', [
+    txt('Wah ini inovasi yang beneran kepake, bukan cuma teori doang '),
+    el('SPAN', [img('⚡')]),
+    el('SPAN', [img('🔋')]),
+    el('SPAN', [img('🚗')]),
+  ]);
+  assert.equal(
+    normaliseYouTubeText(extractYouTubeNodeText(rendered)),
+    normaliseYouTubeText('Wah ini inovasi yang beneran kepake, bukan cuma teori doang ⚡️🔋🚗'),
+  );
+
+  // Zero-width space around an emoji in `#contenteditable-root` still matches.
+  const editor = el('DIV', [
+    txt('Seminar kesehatan di sekolah itu langkah kecil yang dampaknya panjang \u200B'),
+    img('👍'),
+    el('BR', []),
+  ]);
+  assert.equal(
+    normaliseYouTubeText(extractYouTubeNodeText(editor)),
+    normaliseYouTubeText('Seminar kesehatan di sekolah itu langkah kecil yang dampaknya panjang 👍'),
+  );
 });

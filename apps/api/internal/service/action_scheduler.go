@@ -80,10 +80,15 @@ type ActionScheduler struct {
 	// leased pool worker instead of being queued on the account's container.
 	// nil keeps the legacy Redis pull path byte-for-byte.
 	pool *PoolDispatch
-	// pending holds the release func of each pushed job, keyed by job id, until
-	// its verdict arrives. The leases (account lock + worker slot) must outlive
-	// the dispatch but not the job.
+	// pending holds the release func + push time of each pushed job, keyed by
+	// job id, until its verdict arrives. The leases (account lock + worker slot)
+	// must outlive the dispatch but not the job.
 	pending sync.Map
+}
+
+type pendingDispatch struct {
+	release  func()
+	pushedAt time.Time
 }
 
 // ReleaseJob runs and forgets the leases held for a pushed job. JobService calls
@@ -91,8 +96,27 @@ type ActionScheduler struct {
 // no-op.
 func (s *ActionScheduler) ReleaseJob(jobID string) {
 	if v, ok := s.pending.LoadAndDelete(jobID); ok {
-		v.(func())()
+		v.(pendingDispatch).release()
 	}
+}
+
+// inFlightCount returns the number of currently pushed pooled jobs, expiring
+// any orphaned entry older than StaleRunningAfter so a lost callback can never
+// wedge the concurrency cap.
+func (s *ActionScheduler) inFlightCount(now time.Time) int {
+	n := 0
+	s.pending.Range(func(k, v any) bool {
+		entry := v.(pendingDispatch)
+		if now.Sub(entry.pushedAt) >= StaleRunningAfter {
+			if id, ok := k.(string); ok {
+				s.ReleaseJob(id)
+			}
+			return true
+		}
+		n++
+		return true
+	})
+	return n
 }
 
 // ActionSchedulerConfig bounds the loop. Zero values fall back to documented
@@ -100,6 +124,11 @@ func (s *ActionScheduler) ReleaseJob(jobID string) {
 type ActionSchedulerConfig struct {
 	// TickBudget caps how many jobs one tick may claim (bounds DB + Redis load).
 	TickBudget int
+	// MaxInFlight caps how many pooled jobs may execute concurrently across the
+	// fleet. When > 0 in stateless pool mode, Tick leaves surplus PENDING jobs
+	// untouched until a running worker frees a slot instead of claiming and
+	// rescheduling them against busy workers. Zero disables the cap.
+	MaxInFlight int
 	// Cooldown is the per-(account, target) gate window (P3-09).
 	Cooldown time.Duration
 	// AccountPace is the minimum spacing between ANY two actions on the same
@@ -181,7 +210,7 @@ func (s *ActionScheduler) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 20 * time.Second
 	}
-	s.log.Info("action scheduler started", "interval", interval, "tickBudget", s.cfg.TickBudget)
+	s.log.Info("action scheduler started", "interval", interval, "tickBudget", s.cfg.TickBudget, "maxInFlight", s.cfg.MaxInFlight)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -212,8 +241,18 @@ func (s *ActionScheduler) Tick(ctx context.Context) error {
 	} else if n > 0 {
 		s.log.Info("action: requeued stranded jobs", "count", n)
 	}
+	limit := s.cfg.TickBudget
+	if s.pool != nil && s.cfg.MaxInFlight > 0 {
+		free := s.cfg.MaxInFlight - s.inFlightCount(s.clock())
+		if free <= 0 {
+			return nil
+		}
+		if free < limit {
+			limit = free
+		}
+	}
 	claimed := 0
-	for claimed < s.cfg.TickBudget {
+	for claimed < limit {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -234,7 +273,11 @@ func (s *ActionScheduler) Tick(ctx context.Context) error {
 // would starve large fleets; a global scan with a per-account claim is FIFO
 // within each account and fair across them.
 func (s *ActionScheduler) claimAny(ctx context.Context) (domain.ActionJob, error) {
-	pending, err := s.actions.ListActionJobsByStatus(ctx, domain.JobStatusPending, &s.cfg.TickBudget, nil)
+	scanLimit := s.cfg.TickBudget
+	if scanLimit < 20 {
+		scanLimit = 20
+	}
+	pending, err := s.actions.ListActionJobsByStatus(ctx, domain.JobStatusPending, &scanLimit, nil)
 	if err != nil {
 		return domain.ActionJob{}, fmt.Errorf("list pending actions: %w", err)
 	}
@@ -312,35 +355,64 @@ func (s *ActionScheduler) dispatchOne(ctx context.Context, job domain.ActionJob)
 		}
 	}
 
+	// In stateless pool mode, lease a worker BEFORE spending any rate-limit,
+	// cooldown, or per-account pacing gate. When all workers are busy, Acquire
+	// fails with ErrPoolUnavailable and the job must requeue without burning
+	// the account's cooldown, hourly quota, or 8-minute pacing slot.
+	var (
+		pooledWorker  domain.Worker
+		pooledRelease func()
+	)
+	if pooled {
+		w, release, err := s.pool.Acquire(ctx, job, acc)
+		if err != nil {
+			s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("publish: %v", err))
+			return
+		}
+		pooledWorker = w
+		pooledRelease = release
+	}
+	releasePool := func() {
+		if pooledRelease != nil {
+			pooledRelease()
+			pooledRelease = nil
+		}
+	}
+
 	// Gate 1: cooldown. A cooled-down target means we already acted on it
 	// recently; skipping now is the whole point of the gate.
 	if s.cooldown != nil {
 		ok, err := s.cooldown.Acquire(ctx, job.AccountID, tgt.URL, s.cfg.Cooldown)
 		if err != nil {
+			releasePool()
 			s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("cooldown gate: %v", err))
 			return
 		}
 		if !ok {
+			releasePool()
 			s.reschedule(ctx, job, s.cfg.Cooldown, "target is cooling down")
 			return
 		}
 	}
 
-	// Gate 2: the platform's hourly budget. Refused -> reschedule for the reset
-	// so the job does not loop tightly against a spent quota.
+	// Gate 2: per-account hourly budget for the platform (PRD F6.4: IG 30/hr,
+	// Threads 15/hr per account). Refused -> reschedule for the reset so the
+	// job does not loop tightly against a spent quota.
 	if s.limits != nil {
 		limit := s.cfg.RateLimits[string(acc.Platform)]
-		ok, retryAfter, err := s.limits.Allow(ctx, string(acc.Platform), limit, s.cfg.RateWindow)
+		ok, retryAfter, err := s.limits.Allow(ctx, job.AccountID, string(acc.Platform), limit, s.cfg.RateWindow)
 		if err != nil {
+			releasePool()
 			s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("rate limiter: %v", err))
 			return
 		}
 		if !ok {
+			releasePool()
 			delay := retryAfter
 			if delay <= 0 {
 				delay = s.cfg.RateWindow
 			}
-			s.reschedule(ctx, job, delay, "platform rate budget spent")
+			s.reschedule(ctx, job, delay, "account rate budget spent")
 			return
 		}
 	}
@@ -354,10 +426,12 @@ func (s *ActionScheduler) dispatchOne(ctx context.Context, job domain.ActionJob)
 	if s.cooldown != nil && s.cfg.AccountPace > 0 {
 		ok, err := s.cooldown.Acquire(ctx, job.AccountID, accountPaceKey, s.cfg.AccountPace)
 		if err != nil {
+			releasePool()
 			s.reschedule(ctx, job, s.cfg.AccountPace, fmt.Sprintf("account pace gate: %v", err))
 			return
 		}
 		if !ok {
+			releasePool()
 			s.reschedule(ctx, job, s.cfg.AccountPace, "account is pacing (a recent action is still within the per-account window)")
 			return
 		}
@@ -365,7 +439,7 @@ func (s *ActionScheduler) dispatchOne(ctx context.Context, job domain.ActionJob)
 
 	var publishErr error
 	if pooled {
-		publishErr = s.publishPooled(ctx, job, acc, tgt, text)
+		publishErr = s.pushPooled(ctx, job, acc, tgt, text, pooledWorker, pooledRelease)
 	} else {
 		publishErr = s.publish(ctx, job, acc, workerID, tgt, text)
 	}
@@ -525,15 +599,13 @@ func (s *ActionScheduler) publish(ctx context.Context, job domain.ActionJob, acc
 	return nil
 }
 
-// publishPooled pushes the same job over HTTPS to a freshly leased pool worker.
-// There is no queue and no waker: the request IS the wake.
-func (s *ActionScheduler) publishPooled(ctx context.Context, job domain.ActionJob, acc domain.Account, tgt domain.Target, text composedText) error {
+// pushPooled pushes the job over HTTPS to an already-leased pool worker.
+// There is no queue and no waker: the request IS the wake. Ownership of
+// release transfers to s.pending on success; on any error release is called
+// before returning.
+func (s *ActionScheduler) pushPooled(ctx context.Context, job domain.ActionJob, acc domain.Account, tgt domain.Target, text composedText, worker domain.Worker, release func()) error {
 	payload := s.buildJob(ctx, job, acc, tgt, text)
 
-	worker, release, err := s.pool.Acquire(ctx, job, acc)
-	if err != nil {
-		return err
-	}
 	spec, err := s.pool.RuntimeSpec(ctx, acc)
 	if err != nil {
 		release()
@@ -565,7 +637,7 @@ func (s *ActionScheduler) publishPooled(ctx context.Context, job domain.ActionJo
 	// The verdict arrives by callback; JobService.RecordAttempt releases the
 	// leases when it does. Handing the release func over via the job id keeps
 	// the callback path free of scheduler state.
-	s.pending.Store(job.ID, release)
+	s.pending.Store(job.ID, pendingDispatch{release: release, pushedAt: s.clock()})
 	return nil
 }
 

@@ -346,7 +346,7 @@ func (q *Queries) LatestActionLogsByJobs(ctx context.Context, dollar_1 []pgtype.
 const listActionJobs = `-- name: ListActionJobs :many
 SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
 FROM action_job
-ORDER BY scheduled_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $1 OFFSET $2
 `
 
