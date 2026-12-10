@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rekomendasi Server VPS, Simulasi Proxy & Rancangan Anggaran — Project SMM</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --border: #e2e8f0;
+      --primary: #1d4ed8;
+      --primary-light: #eff6ff;
+      --primary-dark: #1e3a8a;
+      --emerald: #059669;
+      --emerald-light: #ecfdf5;
+      --amber: #d97706;
+      --amber-light: #fffbeb;
+      --purple: #7c3aed;
+      --radius: 14px;
+      --shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.58;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 1100px; margin: 0 auto; padding: 32px 24px 56px; }
+
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #1d4ed8 100%);
+      color: #ffffff;
+      border-radius: 20px;
+      padding: 38px 40px;
+      margin-bottom: 28px;
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 12px 32px rgba(29, 78, 216, 0.22);
+    }
+    .hero::after {
+      content: ""; position: absolute; top: -60px; right: -60px;
+      width: 250px; height: 250px; border-radius: 50%; background: rgba(255,255,255,0.07);
+    }
+    .hero-badge {
+      display: inline-block; background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.25);
+      padding: 5px 13px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 13px;
+    }
+    .hero h1 { font-size: 29px; font-weight: 800; line-height: 1.22; margin-bottom: 10px; max-width: 850px; }
+    .hero p { font-size: 14.8px; color: #cbd5e1; max-width: 810px; margin-bottom: 20px; }
+    .hero-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.2px; color: #e2e8f0; }
+    .hero-meta span { background: rgba(15,23,42,0.38); padding: 5px 11px; border-radius: 8px; }
+
+    .section { margin-bottom: 30px; }
+    .section-title { font-size: 20px; font-weight: 800; color: var(--ink); margin-bottom: 5px; }
+    .section-sub { font-size: 13.6px; color: var(--muted); margin-bottom: 15px; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; box-shadow: var(--shadow); }
+    .kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--subtle); margin-bottom: 6px; }
+    .kpi-value { font-size: 23px; font-weight: 800; color: var(--primary-dark); margin-bottom: 5px; }
+    .kpi-card.highlight { border-color: #93c5fd; background: linear-gradient(180deg, #eff6ff 0%, #ffffff 100%); }
+    .kpi-card.good .kpi-value { color: var(--emerald); }
+    .kpi-desc { font-size: 12.8px; color: var(--muted); }
+
+    .sim-banner {
+      background: #0f172a;
+      color: #ffffff;
+      border-radius: 16px;
+      padding: 22px 24px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+    }
+    .sim-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 14px 0; }
+    .sim-stat { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 13px 15px; }
+    .sim-stat .lbl { font-size: 10.5px; text-transform: uppercase; color: #94a3b8; font-weight: 700; margin-bottom: 4px; }
+    .sim-stat .val { font-size: 20px; font-weight: 800; color: #38bdf8; margin-bottom: 3px; }
+    .sim-stat .val.green { color: #34d399; }
+    .sim-stat .val.amber { color: #fbbf24; }
+    .sim-stat .sub { font-size: 11.8px; color: #cbd5e1; line-height: 1.38; }
+
+    .table-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow); }
+    table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+    th { background: #0f172a; color: #ffffff; text-align: left; padding: 11px 12px; font-weight: 700; font-size: 11.8px; }
+    td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    tr:nth-child(even) td { background: #f8fafc; }
+    .col-highlight { background: #eff6ff !important; font-weight: 600; }
+    .row-highlight td { background: #ecfdf5 !important; font-weight: 600; }
+    .total-row td { background: #e2e8f0 !important; font-weight: 800; font-size: 13.4px; color: var(--ink); }
+    .total-row td.col-highlight { background: #dbeafe !important; color: var(--primary-dark); }
+
+    .proxy-banner {
+      background: linear-gradient(135deg, #ecfdf5 0%, #eff6ff 100%);
+      border: 1.5px solid #a7f3d0;
+      border-radius: 14px;
+      padding: 16px 18px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .proxy-box { background: #ffffff; border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+    .proxy-box h4 { font-size: 14.5px; font-weight: 800; color: var(--ink); margin-bottom: 4px; }
+    .proxy-badge { display: inline-block; font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-bottom: 6px; }
+    .pb-main { background: #dbeafe; color: #1d4ed8; }
+    .pb-vip { background: #fef3c7; color: #b45309; }
+    .proxy-box p { font-size: 12.4px; color: var(--muted); margin-bottom: 5px; }
+    .proxy-price { font-size: 13px; font-weight: 800; color: var(--emerald); }
+
+    .rec-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    .rec-card {
+      background: var(--surface); border: 1.5px solid var(--border); border-radius: 16px;
+      padding: 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; position: relative;
+    }
+    .rec-card.recommended {
+      border: 2.5px solid var(--primary);
+      background: linear-gradient(180deg, #f8fbff 0%, #ffffff 35%);
+      box-shadow: 0 10px 28px rgba(29, 78, 216, 0.12);
+    }
+    .rec-ribbon {
+      position: absolute; top: -12px; right: 20px; background: var(--primary); color: #ffffff;
+      font-size: 10.5px; font-weight: 800; letter-spacing: 0.05em; padding: 4px 12px;
+      border-radius: 999px; text-transform: uppercase;
+    }
+    .rec-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+    .rec-tier { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--primary); }
+    .rec-name { font-size: 18px; font-weight: 800; color: var(--ink); }
+    .rec-scale { font-size: 12.4px; color: var(--muted); margin-top: 2px; }
+    .rec-price-box { text-align: right; white-space: nowrap; }
+    .rec-price { font-size: 21px; font-weight: 800; color: var(--primary-dark); }
+    .rec-price-sub { font-size: 10.8px; color: var(--subtle); }
+    .spec-pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 11px; }
+    .spec-pill { background: #f1f5f9; color: #334155; font-size: 11.2px; font-weight: 600; padding: 3.5px 8px; border-radius: 7px; }
+    .cost-list { list-style: none; margin-bottom: 11px; font-size: 12.5px; }
+    .cost-list li { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px dashed #e2e8f0; }
+    .cost-list li:last-child { border-bottom: none; }
+    .cost-list .val { font-weight: 700; color: var(--ink); }
+    .rec-note { margin-top: auto; background: #f8fafc; border-left: 3px solid var(--primary); padding: 8px 11px; border-radius: 6px; font-size: 12px; color: var(--muted); }
+
+    .tips-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+    .tip-card { background: var(--surface); border: 1px solid var(--border); border-top: 4px solid var(--emerald); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+    .tip-card h4 { font-size: 13.8px; font-weight: 700; margin-bottom: 5px; color: var(--ink); }
+    .tip-card p { font-size: 12.4px; color: var(--muted); }
+
+    .footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 11.4px; color: var(--subtle); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+    @media (max-width: 860px) {
+      .kpi-grid, .sim-grid, .rec-grid, .tips-grid, .proxy-banner { grid-template-columns: 1fr; }
+    }
+    @media print {
+      body { background: #ffffff; }
+      .container { max-width: 100%; padding: 8px 12px; }
+      .hero, .kpi-card, .sim-banner, .rec-card, .table-wrap, .tip-card, .proxy-banner {
+        box-shadow: none !important; break-inside: avoid;
+      }
+      .page-break { page-break-before: always; }
+      * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- HERO -->
+    <header class="hero">
+      <div class="hero-badge">Rancangan Anggaran Final · Apify Free ($0) · Simulasi 20×50 Akun/Hari</div>
+      <h1>Rekomendasi Single-VPS, Simulasi Proxy &amp; Rancangan Anggaran Project SMM</h1>
+      <p>Rancangan anggaran operasional lengkap yang telah divalidasi dengan data uji coba nyata di <strong>boxd</strong>, menggunakan <strong>Apify Free ($5/bln gratis)</strong> serta simulasi beban harian <strong>20 action × 50 akun (1.000 aksi/hari)</strong>.</p>
+      <div class="hero-meta">
+        <span>📅 Riset: November 2026</span>
+        <span>💱 Kurs: 1 USD = Rp 18.350</span>
+        <span>🚀 Simulasi: 30.000 Aksi / Bulan</span>
+        <span>💰 Rekomendasi Terbaik: Rp 877 rb / bln</span>
+      </div>
+    </header>
+
+    <!-- EXECUTIVE SUMMARY -->
+    <section class="section">
+      <h2 class="section-title">1. Ringkasan Eksekutif (Inti dalam 1 Menit)</h2>
+      <div class="kpi-grid">
+        <div class="kpi-card highlight">
+          <div class="kpi-label">Rekomendasi Terbaik (Opsi 2)</div>
+          <div class="kpi-value">Rp 877 rb / bln</div>
+          <p class="kpi-desc"><strong>Paket Growth (16 GB / 200 GB NVMe)</strong> — di bawah Rp 1 Juta/bln sudah lengkap VPS Indonesia, Proxy, AI, Domain &amp; Backup (Apify Free Rp 0)!</p>
+        </div>
+        <div class="kpi-card good">
+          <div class="kpi-label">Simulasi 20×50 Akun / Hari</div>
+          <div class="kpi-value">~150 GB / bln</div>
+          <p class="kpi-desc">1.000 aksi/hari (~5 MB/aksi). Biaya proxy hanya <strong>Rp 257rb/bln</strong> (Hybrid UR+Ghost) atau <strong>Rp 495rb/bln</strong> jika 100% Top-Up Ghost Proxies.</p>
+        </div>
+        <div class="kpi-card good">
+          <div class="kpi-label">Hemat vs Uji Coba boxd</div>
+          <div class="kpi-value">Hemat ~70% Server</div>
+          <p class="kpi-desc">12 VM di <strong>boxd</strong> proyeksinya <strong>Rp 1,52–1,65 Jt/bln</strong> hanya untuk server. 1 VPS 16 GB Indonesia cukup <strong>Rp 465rb/bln</strong> (12× lebih mudah dirawat).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIMULATION SECTION -->
+    <section class="section">
+      <h2 class="section-title">2. Simulasi Pemakaian Proxy: 20 Action × 50 Akun / Hari</h2>
+      <p class="section-sub">Berdasarkan durasi aksi nyata di server (<strong>25,2 detik/aksi</strong>) dengan pemuatan halaman penuh agar alami &amp; aman dari blokir.</p>
+
+      <div class="sim-banner">
+        <div style="font-size:14px;font-weight:700;color:#e2e8f0;">⚡ Simulasi Beban Operasional: 20 Batch Action × 50 Akun = 1.000 Eksekusi Aksi / Hari</div>
+        <div class="sim-grid">
+          <div class="sim-stat">
+            <div class="lbl">Volume Bulanan</div>
+            <div class="val">30.000 Aksi</div>
+            <div class="sub">1.000 aksi/hari × 30 hari kerja penuh</div>
+          </div>
+          <div class="sim-stat">
+            <div class="lbl">Data per 1× Action</div>
+            <div class="val amber">~3 – 8 MB</div>
+            <div class="sub">Foto/teks ~3 MB · Normal ~5 MB · Video Reels/YT ~8 MB</div>
+          </div>
+          <div class="sim-stat">
+            <div class="lbl">Kebutuhan Kuota Proxy</div>
+            <div class="val">150 GB / bln</div>
+            <div class="sub">Acuan normal (~5 GB/hari). Ringan 90 GB · Berat 240 GB</div>
+          </div>
+          <div class="sim-stat">
+            <div class="lbl">Waktu Eksekusi (VPS 16 GB)</div>
+            <div class="val green">~2 mnt / batch</div>
+            <div class="sub">10–15 worker serentak → 50 akun selesai dalam ~1,5–2,5 menit!</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Skenario Beban Halaman</th>
+              <th>Data / 1× Action</th>
+              <th>Total / Hari (1.000 aksi)</th>
+              <th>Total / Bulan (30.000 aksi)</th>
+              <th>100% Top-Up Ghost Proxies ($0,18/GB)</th>
+              <th style="background:#059669">Hybrid (UR Pro + Ghost Top-Up 50 GB)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Ringan</strong> (Post Foto / Threads)</td>
+              <td>~3 MB</td>
+              <td>3 GB / hari</td>
+              <td>90 GB / bulan</td>
+              <td>Rp 297.000 / bln</td>
+              <td><strong>Rp 257.000 / bln</strong></td>
+            </tr>
+            <tr class="row-highlight">
+              <td><strong>Normal ⭐ (Campuran IG/Threads/YT)</strong></td>
+              <td><strong>~5 MB</strong></td>
+              <td><strong>5 GB / hari</strong></td>
+              <td><strong>150 GB / bulan</strong></td>
+              <td><strong>Rp 495.000 / bln</strong></td>
+              <td><strong>Rp 257.000 / bln</strong> *(UR baru pakai 1,5% dari 10 TB!)*</td>
+            </tr>
+            <tr>
+              <td><strong>Berat</strong> (Mayoritas Reels / YT Shorts)</td>
+              <td>~8 MB</td>
+              <td>8 GB / hari</td>
+              <td>240 GB / bulan</td>
+              <td>Rp 793.000 / bln</td>
+              <td><strong>Rp 257.000 / bln</strong> *(UR baru pakai 2,4% dari 10 TB!)*</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="proxy-banner">
+        <div class="proxy-box">
+          <span class="proxy-badge pb-main">LANGGANAN FLAT · 94% FLEET · AMAN (0 BAN)</span>
+          <h4>URnetwork Pro (eks BringYour · ur.io)</h4>
+          <p>Langganan flat <strong>$5/bln (Rp 92rb)</strong> atau <strong>$40/thn (Rp 61rb/bln)</strong> langsung dapat <strong>1.000 proxy + 10.000 GB (10 TB)/bln</strong>. Tersedia juga top-up data pack $3 per 1 TB jika kurang.</p>
+          <div class="proxy-price">Status Audit: 133 login · ~85% sukses · 0 akun ban</div>
+        </div>
+        <div class="proxy-box">
+          <span class="proxy-badge pb-vip">SISTEM TOP-UP GB (NON-EXPIRING) · 6% FLEET · AMAN</span>
+          <h4>Ghost Proxies (ghostproxies.net · Resi &amp; 4G/5G Mobile ID)</h4>
+          <p><strong>Ya, sistem TOP-UP saldo GB!</strong> Saldo GB <strong>tidak pernah hangus</strong> selama akun aktif. Mulai $8 dapat 41 GB (Rp 147rb) hingga $0,18/GB (~Rp 3.300/GB).</p>
+          <div class="proxy-price">Status Audit: ~86% sukses · 0 akun ban · Cocok akun VIP</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 RECOMMENDATIONS -->
+    <section class="section page-break">
+      <h2 class="section-title">3. Rancangan Anggaran: 4 Rekomendasi Paket (Apify Free Rp 0)</h2>
+      <p class="section-sub">Disk minimal 120–400 GB (sesuai temuan disk aktual 42 GB di `smm-hub`) &amp; Apify menggunakan Free Tier ($5 kredit gratis/bln).</p>
+
+      <div class="rec-grid">
+        <div class="rec-card">
+          <div class="rec-header">
+            <div>
+              <div class="rec-tier">Opsi 1 · Skala Awal / Pilot</div>
+              <div class="rec-name">Paket Starter</div>
+              <div class="rec-scale">Cocok untuk <strong>10 – 50 Akun</strong> (4–6 worker aktif)</div>
+            </div>
+            <div class="rec-price-box">
+              <div class="rec-price">Rp 658 rb</div>
+              <div class="rec-price-sub">Rp 7,90 Jt / tahun</div>
+            </div>
+          </div>
+          <div class="spec-pill-row">
+            <span class="spec-pill">VPS: Biznet Gio MM 8.4 + Disk</span>
+            <span class="spec-pill">4 vCPU · 8 GB · 120 GB SSD</span>
+            <span class="spec-pill">🇮🇩 Server Indonesia</span>
+          </div>
+          <ul class="cost-list">
+            <li><span>Sewa VPS (8 GB RAM + 120 GB Disk)</span><span class="val">Rp 329.000</span></li>
+            <li><span>URnetwork Pro (1 akun · 1.000 proxy · 10 TB)</span><span class="val">Rp 92.000</span></li>
+            <li><span>Ghost Proxies Top-Up (41 GB · non-expiring)</span><span class="val">Rp 147.000</span></li>
+            <li><span>Apify ($5 gratis), Composio &amp; SMTP</span><span class="val" style="color:#059669">Rp 0 (Gratis)</span></li>
+            <li><span>AI Comment Generator (GPT-4o-mini)</span><span class="val">Rp 55.000</span></li>
+            <li><span>Domain (.id/.com) + Backup Cloudflare R2</span><span class="val">Rp 35.000</span></li>
+          </ul>
+          <div class="rec-note"><strong>Kelebihan:</strong> Modal awal super hemat (~Rp 658rb/bln) dengan disk aman 120 GB untuk pilot &amp; UMKM.</div>
+        </div>
+
+        <div class="rec-card recommended">
+          <div class="rec-ribbon">⭐ Rekomendasi Terbaik</div>
+          <div class="rec-header">
+            <div>
+              <div class="rec-tier">Opsi 2 · Sesuai Simulasi 20×50 Akun/Hari</div>
+              <div class="rec-name">Paket Growth</div>
+              <div class="rec-scale">Cocok untuk <strong>50 – 150 Akun</strong> (10–15 worker aktif)</div>
+            </div>
+            <div class="rec-price-box">
+              <div class="rec-price">Rp 877 rb</div>
+              <div class="rec-price-sub">Rp 10,52 Jt / tahun</div>
+            </div>
+          </div>
+          <div class="spec-pill-row">
+            <span class="spec-pill">VPS: Hostinger KVM 4 / Biznet Gio LL 16.8</span>
+            <span class="spec-pill">4–8 vCPU · 16 GB · 200 GB NVMe</span>
+            <span class="spec-pill">🇮🇩 Server Indonesia</span>
+          </div>
+          <ul class="cost-list">
+            <li><span>Sewa VPS (16 GB / 200 GB · Normal)</span><span class="val">Rp 465.000</span></li>
+            <li><span>URnetwork Pro (1 akun · 1.000 proxy · 10 TB)</span><span class="val">Rp 92.000</span></li>
+            <li><span>Ghost Proxies Top-Up (~50 GB/bln)</span><span class="val">Rp 165.000</span></li>
+            <li><span>Apify ($5 gratis), Composio &amp; SMTP</span><span class="val" style="color:#059669">Rp 0 (Gratis)</span></li>
+            <li><span>AI Comment Generator (GPT-4o-mini / Flash)</span><span class="val">Rp 110.000</span></li>
+            <li><span>Domain (.id/.com) + Backup Cloudflare R2</span><span class="val">Rp 45.000</span></li>
+          </ul>
+          <div class="rec-note"><strong>Terbaik!</strong> Di bawah Rp 1 Juta/bln untuk <strong>30.000 aksi/bln</strong> &amp; setara 12 VM boxd! <em>(Jika 100% Top-Up Ghost 150 GB tanpa UR: Rp 1,12 Jt/bln).</em></div>
+        </div>
+
+        <div class="rec-card">
+          <div class="rec-header">
+            <div>
+              <div class="rec-tier">Opsi 3 · Skala Agensi</div>
+              <div class="rec-name">Paket Business</div>
+              <div class="rec-scale">Cocok untuk <strong>150 – 400 Akun</strong> (20–28 worker aktif)</div>
+            </div>
+            <div class="rec-price-box">
+              <div class="rec-price">Rp 1,81 Jt</div>
+              <div class="rec-price-sub">Rp 21,76 Jt / tahun</div>
+            </div>
+          </div>
+          <div class="spec-pill-row">
+            <span class="spec-pill">VPS: Hostinger Indonesia KVM 8</span>
+            <span class="spec-pill">8 vCPU · 32 GB · 400 GB NVMe</span>
+            <span class="spec-pill">🇮🇩 Server Indonesia/Asia</span>
+          </div>
+          <ul class="cost-list">
+            <li><span>Sewa VPS (Hostinger KVM 8 · Normal)</span><span class="val">Rp 854.000</span></li>
+            <li><span>URnetwork Pro (2 akun · 2.000 proxy · 20 TB)</span><span class="val">Rp 184.000</span></li>
+            <li><span>Ghost Proxies Top-Up (~150 GB/bln)</span><span class="val">Rp 495.000</span></li>
+            <li><span>Apify ($5 gratis), Composio &amp; SMTP</span><span class="val" style="color:#059669">Rp 0 (Gratis)</span></li>
+            <li><span>AI Comment Generator (Volume Tinggi)</span><span class="val">Rp 220.000</span></li>
+            <li><span>Domain + Backup Cloudflare R2 (100 GB)</span><span class="val">Rp 60.000</span></li>
+          </ul>
+          <div class="rec-note"><strong>Kelebihan:</strong> RAM 32 GB + 400 GB NVMe sangat lega. Promo 24 bln Hostinger bahkan hanya Rp 426.900/bln.</div>
+        </div>
+
+        <div class="rec-card">
+          <div class="rec-header">
+            <div>
+              <div class="rec-tier">Opsi 4 · Skala Penuh 1.064 Akun</div>
+              <div class="rec-name">Paket Enterprise Lite</div>
+              <div class="rec-scale">Cocok untuk <strong>400 – 1.064 Akun</strong> (30–45 worker aktif)</div>
+            </div>
+            <div class="rec-price-box">
+              <div class="rec-price">Rp 5,67 Jt</div>
+              <div class="rec-price-sub">Alt hemat SG: Rp 2,47 Jt / bln</div>
+            </div>
+          </div>
+          <div class="spec-pill-row">
+            <span class="spec-pill">VPS: IDCloudHost NVMe 9 (Lokal)</span>
+            <span class="spec-pill">16 vCPU · 32 GB · 400 GB NVMe</span>
+            <span class="spec-pill">Alt SG: Contabo 48 GB (Rp 750rb)</span>
+          </div>
+          <ul class="cost-list">
+            <li><span>Sewa VPS (IDCloudHost NVMe 9)</span><span class="val">Rp 3.600.000</span></li>
+            <li><span>URnetwork Pro (2 akun · 2.000 proxy · 20 TB)</span><span class="val">Rp 184.000</span></li>
+            <li><span>Ghost Proxies Top-Up (~300 GB/bln)</span><span class="val">Rp 990.000</span></li>
+            <li><span>Apify Starter ($19 · Rp 0 jika cukup $5 Free)</span><span class="val">Rp 349.000</span></li>
+            <li><span>AI Volume Tinggi (Composio/SMTP Rp 0)</span><span class="val">Rp 459.000</span></li>
+            <li><span>Domain + Backup Cloudflare R2 (200 GB)</span><span class="val">Rp 85.000</span></li>
+          </ul>
+          <div class="rec-note"><strong>Opsi Super Hemat:</strong> Pakai Contabo Singapore (48 GB RAM · Rp 750rb) + Apify Free → total hanya <strong>Rp 2,47 Jt/bln</strong> untuk 1.064 akun!</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FULL BUDGET TABLE & MIGRATION -->
+    <section class="section page-break">
+      <h2 class="section-title">4. Tabel Ringkasan Rancangan Anggaran Bulanan &amp; Tahunan</h2>
+      <div class="table-wrap" style="margin-bottom:24px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Pos Anggaran / Bulan</th>
+              <th>Opsi 1: Starter<br/><span style="font-weight:400;opacity:0.8">10–50 Akun</span></th>
+              <th style="background:#1d4ed8">Opsi 2: Growth ⭐<br/><span style="font-weight:400;opacity:0.9">50–150 Akun</span></th>
+              <th>Opsi 3: Business<br/><span style="font-weight:400;opacity:0.8">150–400 Akun</span></th>
+              <th>Opsi 4: Enterprise<br/><span style="font-weight:400;opacity:0.8">400–1.064 Akun</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Spesifikasi 1 VPS</strong></td>
+              <td>4 vCPU / 8 GB / 120 GB</td>
+              <td class="col-highlight">4–8 vCPU / 16 GB / 200 GB</td>
+              <td>8 vCPU / 32 GB / 400 GB</td>
+              <td>16 vCPU / 32 GB / 400 GB</td>
+            </tr>
+            <tr>
+              <td><strong>1. Sewa Server VPS</strong></td>
+              <td>Rp 329.000</td>
+              <td class="col-highlight">Rp 465.000</td>
+              <td>Rp 854.000</td>
+              <td>Rp 3.600.000</td>
+            </tr>
+            <tr>
+              <td><strong>2. URnetwork Pro (10–20 TB)</strong></td>
+              <td>Rp 92.000</td>
+              <td class="col-highlight">Rp 92.000</td>
+              <td>Rp 184.000</td>
+              <td>Rp 184.000</td>
+            </tr>
+            <tr>
+              <td><strong>3. Ghost Proxies (Top-Up)</strong></td>
+              <td>Rp 147.000</td>
+              <td class="col-highlight">Rp 165.000</td>
+              <td>Rp 495.000</td>
+              <td>Rp 990.000</td>
+            </tr>
+            <tr>
+              <td><strong>4. Apify Scraping</strong></td>
+              <td>Rp 0 (Free $5)</td>
+              <td class="col-highlight">Rp 0 (Free $5)</td>
+              <td>Rp 0 (Free $5)</td>
+              <td>Rp 349.000</td>
+            </tr>
+            <tr>
+              <td><strong>5. AI / LLM API</strong></td>
+              <td>Rp 55.000</td>
+              <td class="col-highlight">Rp 110.000</td>
+              <td>Rp 220.000</td>
+              <td>Rp 459.000</td>
+            </tr>
+            <tr>
+              <td><strong>6. Composio &amp; SMTP</strong></td>
+              <td>Rp 0 (Gratis)</td>
+              <td class="col-highlight">Rp 0 (Gratis)</td>
+              <td>Rp 0 (Gratis)</td>
+              <td>Rp 0 (Gratis)</td>
+            </tr>
+            <tr>
+              <td><strong>7. Domain &amp; Backup R2</strong></td>
+              <td>Rp 35.000</td>
+              <td class="col-highlight">Rp 45.000</td>
+              <td>Rp 60.000</td>
+              <td>Rp 85.000</td>
+            </tr>
+            <tr class="total-row">
+              <td>TOTAL / BULAN</td>
+              <td>Rp 658.000</td>
+              <td class="col-highlight">Rp 877.000</td>
+              <td>Rp 1.813.000</td>
+              <td>Rp 5.667.000</td>
+            </tr>
+            <tr>
+              <td><strong>Proyeksi 1 Tahun (12 Bln)</strong></td>
+              <td>Rp 7.896.000</td>
+              <td class="col-highlight">Rp 10.524.000</td>
+              <td>Rp 21.756.000</td>
+              <td>Rp 68.004.000</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 class="section-title">5. Langkah Wajib Migrasi dari `boxd` ke 1 VPS</h2>
+      <div class="tips-grid" style="margin-top:12px;">
+        <div class="tip-card">
+          <h4>1. Ikat 14 Akun &amp; Upgrade UR Pro</h4>
+          <p>Ikat 14 akun yang belum ber-proxy agar tidak memakai IP VPS, lalu konsolidasi akun free URnetwork ke 1× <strong>UR Pro ($5/bln)</strong>.</p>
+        </div>
+        <div class="tip-card">
+          <h4>2. Top-Up Ghost Proxies Sesuai Pakai</h4>
+          <p>Karena saldo GB Ghost Proxies <strong>tidak pernah hangus</strong>, cukup top-up awal $8–$18 (41–100 GB) dan isi ulang hanya saat saldo menipis.</p>
+        </div>
+        <div class="tip-card">
+          <h4>3. Backup R2 &amp; Matikan VM boxd</h4>
+          <p>Aktifkan backup harian otomatis ke <strong>Cloudflare R2</strong> (~Rp 45rb/bln), migrasikan data `smm-hub`, lalu matikan 12 VM `boxd`.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div>Tervalidasi uji coba nyata boxd (1.064 akun) · Simulasi 20×50 akun/hari · Apify Free ($5/bln) · Nov 2026.</div>
+      <div>Sumber: Biznet Gio, Hostinger ID, IDCloudHost, Contabo, URnetwork, Ghost Proxies, Apify, OpenAI, Composio, Cloudflare R2.</div>
+    </footer>
+
+  </div>
+</body>
+</html>
