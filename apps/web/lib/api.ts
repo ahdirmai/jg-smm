@@ -416,7 +416,7 @@ export const api = {
     // How hard the draft pushes, 1 (gentle) to 5 (sharp); 0 = server default.
     intensity?: number;
     // How long each comment is; empty = medium (the server default).
-    length?: 'short' | 'medium' | 'long';
+    length?: 'auto' | 'short' | 'medium' | 'long';
     // Comment style: text only, text + context-relevant emoticon, emoticon only, fire only, or random mix.
     style?: 'comment_only' | 'comment_emoji' | 'emoji_only' | 'fire_only' | 'random';
     // Optional extra prompt/instructions from the operator to guide generation.

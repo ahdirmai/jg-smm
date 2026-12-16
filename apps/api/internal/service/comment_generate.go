@@ -79,6 +79,7 @@ func (i CommentIntensity) Valid() bool {
 type CommentLength string
 
 const (
+	CommentLengthAuto   CommentLength = "auto"
 	CommentLengthShort  CommentLength = "short"
 	CommentLengthMedium CommentLength = "medium"
 	CommentLengthLong   CommentLength = "long"
@@ -86,7 +87,7 @@ const (
 
 // Valid reports whether l is a known length.
 func (l CommentLength) Valid() bool {
-	return l == CommentLengthShort || l == CommentLengthMedium || l == CommentLengthLong
+	return l == CommentLengthAuto || l == CommentLengthShort || l == CommentLengthMedium || l == CommentLengthLong
 }
 
 // CommentStyle controls whether generated comments are text-only, text with
@@ -154,7 +155,7 @@ type GenerateInput struct {
 	// Intensity steers how hard the comment pushes, 1 (gentle) to 5 (sharp).
 	// 0 means the dashboard default, 3 (balanced).
 	Intensity CommentIntensity
-	// Length steers how long each comment is (short/medium/long). Empty means
+	// Length steers how long each comment is (auto/short/medium/long). Empty means
 	// medium: a one-or-two sentence reply, the old behaviour.
 	Length CommentLength
 	// Style controls text vs emoticon composition (comment_only, comment_emoji,
@@ -178,7 +179,7 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 		return nil, fmt.Errorf("%w: intensity must be 1-5, got %d", domain.ErrValidation, in.Intensity)
 	}
 	if in.Length != "" && !in.Length.Valid() {
-		return nil, fmt.Errorf("%w: length must be short, medium or long, got %q", domain.ErrValidation, in.Length)
+		return nil, fmt.Errorf("%w: length must be auto, short, medium or long, got %q", domain.ErrValidation, in.Length)
 	}
 	if in.Length == "" {
 		in.Length = CommentLengthMedium
@@ -370,6 +371,8 @@ func authorSuffix(handle string) string {
 // lengthInstruction turns the length setting into one prompt line.
 func lengthInstruction(l CommentLength) string {
 	switch l {
+	case CommentLengthAuto:
+		return "auto (mixed): vary length naturally across candidates so the thread looks organic: mix quick short replies (a few words to one short sentence), medium comments (1-2 sentences), and longer thoughts (2-3 sentences) depending on what feels natural"
 	case CommentLengthShort:
 		return "short: one sentence, a few words, the way a quick reply reads"
 	case CommentLengthLong:

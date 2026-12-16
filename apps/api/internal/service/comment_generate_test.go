@@ -41,6 +41,7 @@ func TestGenerateIntensityAndLengthShapePrompt(t *testing.T) {
 		{5, CommentLengthMedium, "pointed", "gentle and agreeable"},
 		// Unset intensity defaults to the balanced middle.
 		{0, CommentLengthMedium, "balanced", "gentle and agreeable"},
+		{3, CommentLengthAuto, "vary length naturally across candidates", ""},
 		{3, CommentLengthShort, "one sentence", "2-3 sentences"},
 		{3, CommentLengthLong, "2-3 sentences", "one sentence"},
 		// Unset length defaults to medium.

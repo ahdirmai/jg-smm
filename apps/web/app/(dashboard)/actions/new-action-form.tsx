@@ -85,7 +85,7 @@ const INTENSITY_LABELS: Record<number, string> = {
   5: 'Sharp',
 };
 // How long each generated comment is; empty on the wire = medium.
-type CommentLength = 'short' | 'medium' | 'long';
+type CommentLength = 'auto' | 'short' | 'medium' | 'long';
 // Comment style: comment only, comment + random context emoticon, emoticon only, fire only, or random mix.
 type CommentStyle = 'comment_only' | 'comment_emoji' | 'emoji_only' | 'fire_only' | 'random';
 const MAX_CUSTOM_PROMPT_LEN = 500;
@@ -220,8 +220,8 @@ export const NewActionForm = forwardRef<
   const [aiMode, setAiMode] = useState<'support' | 'counter'>('support');
   // How hard the AI draft may push; 3 is the server default.
   const [intensity, setIntensity] = useState<number>(INTENSITY_DEFAULT);
-  // How long each draft is; medium is the server default.
-  const [length, setLength] = useState<CommentLength>('medium');
+  // How long each draft is; auto mixes short, medium, and long naturally.
+  const [length, setLength] = useState<CommentLength>('auto');
   // Emoticon/text composition style; comment_only is the server default.
   const [commentStyle, setCommentStyle] = useState<CommentStyle>('comment_only');
   // Optional extra prompt instructions to steer AI comment generation.
@@ -1006,10 +1006,11 @@ export const NewActionForm = forwardRef<
                           onValueChange={(v) => setLength(v as CommentLength)}
                           disabled={commentStyle === 'emoji_only' || commentStyle === 'fire_only'}
                         >
-                          <SelectTrigger className="w-24" aria-label="Comment length">
+                          <SelectTrigger className="w-28" aria-label="Comment length">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
+                            <SelectItem value="auto">Auto (mix)</SelectItem>
                             <SelectItem value="short">Short</SelectItem>
                             <SelectItem value="medium">Medium</SelectItem>
                             <SelectItem value="long">Long</SelectItem>
