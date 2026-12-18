@@ -17,6 +17,7 @@ import {
 } from '@smm/ui';
 import {
   AlertCircle,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
@@ -60,6 +61,27 @@ function statusLabel(value: string): string {
 // Uniform row height: group headers and job rows share it so the window math
 // stays fixed-height (see useVirtualRowWindow).
 const ROW_HEIGHT = 44;
+
+// Queue dates are WIB, pinned so the SSR HTML and the hydrated client agree
+// (the API container runs UTC, the operator reads WIB).
+const DAY_KEY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Jakarta',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const DAY_LABEL_FMT = new Intl.DateTimeFormat('id-ID', {
+  timeZone: 'Asia/Jakarta',
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+});
+
+/** The day a job belongs to: when it started, else when it was due. */
+function jobDay(job: ActionJob): { key: string; label: string } {
+  const at = new Date(job.startedAt ?? job.scheduledAt);
+  return { key: DAY_KEY_FMT.format(at), label: DAY_LABEL_FMT.format(at) };
+}
 
 // Sentinel for the header's whole-queue cancel; it shares the arm state with
 // per-row cancels so arming one control disarms the other.
@@ -339,10 +361,10 @@ export default function ActionsPage() {
     setCollapsed((prev) => ({ ...prev, [targetId]: !prev[targetId] }));
   }
 
-  // Group per target: an operator queues a batch of accounts against a post or
-  // comment, so reading the queue by target keeps all accounts acting on the
-  // same URL together with a single summary header. Flattened to one row array
-  // so fixed-height virtualization stays exact.
+  // Group per date, then per target: the queue is read day by day (what ran
+  // today, what ran yesterday) and every account acting on the same post stays
+  // together under it. Flattened to one row array so fixed-height
+  // virtualization stays exact.
   const { rows, targetCount } = useMemo(() => {
     type TargetGroup = {
       targetId: string;
@@ -354,11 +376,27 @@ export default function ActionsPage() {
       pending: number;
       cancelled: number;
     };
-    type Row = { kind: 'group'; group: TargetGroup } | { kind: 'job'; job: ActionJob };
+    type DayGroup = {
+      key: string;
+      label: string;
+      targets: Map<string, TargetGroup>;
+      jobCount: number;
+    };
+    type Row =
+      | { kind: 'date'; group: DayGroup }
+      | { kind: 'group'; group: TargetGroup }
+      | { kind: 'job'; job: ActionJob };
 
-    const byTarget = new Map<string, TargetGroup>();
+    const byDay = new Map<string, DayGroup>();
     for (const a of filtered) {
-      let group = byTarget.get(a.targetId);
+      const day = jobDay(a);
+      let dayGroup = byDay.get(day.key);
+      if (!dayGroup) {
+        dayGroup = { key: day.key, label: day.label, targets: new Map(), jobCount: 0 };
+        byDay.set(day.key, dayGroup);
+      }
+      dayGroup.jobCount++;
+      let group = dayGroup.targets.get(a.targetId);
       if (!group) {
         group = {
           targetId: a.targetId,
@@ -370,7 +408,7 @@ export default function ActionsPage() {
           pending: 0,
           cancelled: 0,
         };
-        byTarget.set(a.targetId, group);
+        dayGroup.targets.set(a.targetId, group);
       }
       if (!group.targetUrl && a.targetUrl) {
         group.targetUrl = a.targetUrl;
@@ -384,13 +422,18 @@ export default function ActionsPage() {
     }
 
     const out: Row[] = [];
-    for (const group of byTarget.values()) {
-      out.push({ kind: 'group', group });
-      if (!collapsed[group.targetId]) {
-        for (const job of group.jobs) out.push({ kind: 'job', job });
+    let targets = 0;
+    for (const dayGroup of byDay.values()) {
+      out.push({ kind: 'date', group: dayGroup });
+      for (const group of dayGroup.targets.values()) {
+        targets++;
+        out.push({ kind: 'group', group });
+        if (!collapsed[group.targetId]) {
+          for (const job of group.jobs) out.push({ kind: 'job', job });
+        }
       }
     }
-    return { rows: out, targetCount: byTarget.size };
+    return { rows: out, targetCount: targets };
   }, [filtered, collapsed]);
 
   const virtual = useVirtualRowWindow(ROW_HEIGHT);
@@ -575,7 +618,20 @@ export default function ActionsPage() {
               <div style={{ height: rows.length * ROW_HEIGHT, position: 'relative' }}>
                 <div style={{ transform: `translateY(${win.before}px)` }}>
                   {rows.slice(win.start, win.end).map((row) =>
-                    row.kind === 'group' ? (
+                    row.kind === 'date' ? (
+                      <div
+                        key={`d-${row.group.key}`}
+                        className="flex items-center gap-2 border-b border-border/60 bg-secondary/80 px-3 text-xs font-semibold uppercase tracking-wide text-foreground"
+                        style={{ height: ROW_HEIGHT }}
+                      >
+                        <CalendarDays className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span>{row.group.label}</span>
+                        <span className="font-normal normal-case tracking-normal text-muted-foreground">
+                          {row.group.jobCount} job{row.group.jobCount === 1 ? '' : 's'} ·{' '}
+                          {row.group.targets.size} post{row.group.targets.size === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                    ) : row.kind === 'group' ? (
                       <div
                         key={`g-${row.group.targetId}`}
                         role="button"
