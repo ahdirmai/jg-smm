@@ -50,13 +50,17 @@ INSERT INTO heartbeat (worker_id, ts, cpu, mem, jobs_done)
 VALUES ($1, $2, $3, $4, $5);
 
 -- name: TouchWorkerHeartbeat :one
+-- COALESCE on novnc_service: an absent heartbeat URL means "this worker did not
+-- announce one" (a compose fleet publishes noVNC on a random loopback port),
+-- not "erase the URL the operator configured". A plain assignment wiped the
+-- seeded endpoint within one heartbeat and every live view became unusable.
 UPDATE worker SET
     last_heartbeat = $2,
     status         = $3,
     browser_status = $4,
     queue_depth    = $5,
     current_job_id = $6,
-    novnc_service  = $7
+    novnc_service  = COALESCE($7, novnc_service)
 WHERE id = $1
 RETURNING *;
 

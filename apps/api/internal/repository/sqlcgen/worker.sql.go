@@ -336,7 +336,7 @@ UPDATE worker SET
     browser_status = $4,
     queue_depth    = $5,
     current_job_id = $6,
-    novnc_service  = $7
+    novnc_service  = COALESCE($7, novnc_service)
 WHERE id = $1
 RETURNING id, name, container_id, control_channel, action_queue, session_pvc, novnc_service, desired_state, source, region, status, generation, observed_gen, provision_err, browser_status, current_job_id, last_heartbeat, last_action_at, last_error, queue_depth, restart_count, image_version, created_at, location, latitude, longitude, endpoint_url
 `
@@ -351,6 +351,10 @@ type TouchWorkerHeartbeatParams struct {
 	NovncService  *string            `json:"novnc_service"`
 }
 
+// COALESCE on novnc_service: an absent heartbeat URL means "this worker did not
+// announce one" (a compose fleet publishes noVNC on a random loopback port),
+// not "erase the URL the operator configured". A plain assignment wiped the
+// seeded endpoint within one heartbeat and every live view became unusable.
 func (q *Queries) TouchWorkerHeartbeat(ctx context.Context, arg TouchWorkerHeartbeatParams) (Worker, error) {
 	row := q.db.QueryRow(ctx, touchWorkerHeartbeat,
 		arg.ID,

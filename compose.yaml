@@ -333,6 +333,10 @@ services:
     ports: !override
       - '127.0.0.1:24201:6080'
       - '127.0.0.1:24202:8090'
+    environment:
+      # The only noVNC surface this deployment exposes publicly: report it in
+      # every heartbeat so the row never depends on the pool seed alone.
+      NOVNC_URL: ${LOGIN_NOVNC_URL:-https://smm.ahdirmai.my.id/novnc-login}
 
   web:
     build:

@@ -472,6 +472,10 @@ type Querier interface {
 	// written by the ingestor only after a successful snapshot write, so
 	// last_fetched_at always means "data present", not "attempt ran".
 	TouchOfficialAccountFetched(ctx context.Context, id pgtype.UUID) error
+	// COALESCE on novnc_service: an absent heartbeat URL means "this worker did not
+	// announce one" (a compose fleet publishes noVNC on a random loopback port),
+	// not "erase the URL the operator configured". A plain assignment wiped the
+	// seeded endpoint within one heartbeat and every live view became unusable.
 	TouchWorkerHeartbeat(ctx context.Context, arg TouchWorkerHeartbeatParams) (Worker, error)
 	UnassignAccount(ctx context.Context, id pgtype.UUID) (UnassignAccountRow, error)
 	UpdateAccount(ctx context.Context, arg UpdateAccountParams) (UpdateAccountRow, error)
