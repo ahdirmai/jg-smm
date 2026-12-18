@@ -337,6 +337,10 @@ services:
       # The only noVNC surface this deployment exposes publicly: report it in
       # every heartbeat so the row never depends on the pool seed alone.
       NOVNC_URL: ${LOGIN_NOVNC_URL:-https://smm.ahdirmai.my.id/novnc-login}
+      # Boot identity = row name, so a live-view ticket signed for
+      # smm-login-01 verifies here (the compose default is worker-<hostname>,
+      # which no row is named).
+      WORKER_ID: smm-login-01
 
   web:
     build:

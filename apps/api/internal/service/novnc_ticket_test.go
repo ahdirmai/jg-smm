@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/ahdirmai/jg-smm/apps/api/internal/domain"
 )
 
 const ticketSecret = "test-secret-32-bytes-minimum-value"
@@ -94,29 +92,6 @@ func TestProtectedNoVNCURLCarriesTicketIntoTheSocketPath(t *testing.T) {
 		}
 		if err := VerifyLiveViewTicket(ticketSecret, innerTicket, "smm-worker-03", now); err != nil {
 			t.Fatalf("%q: the ticket in the socket path must verify: %v", got, err)
-		}
-	}
-}
-
-// The ticket must bind to the identity the worker itself verifies: its boot
-// identity (container id) when the row knows it, else the row name. Signing the
-// row name on a compose fleet made every WebSocket a 403.
-func TestTicketWorkerIdentity(t *testing.T) {
-	row := func(containerID *string) domain.Worker {
-		return domain.Worker{Name: "smm-worker-1", ContainerID: containerID}
-	}
-	cases := []struct {
-		name string
-		w    domain.Worker
-		want string
-	}{
-		{"boot identity wins", row(new("worker-abc123")), "worker-abc123"},
-		{"empty container id falls back to name", row(new("")), "smm-worker-1"},
-		{"nil container id falls back to name", row(nil), "smm-worker-1"},
-	}
-	for _, tc := range cases {
-		if got := ticketWorkerIdentity(tc.w); got != tc.want {
-			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

@@ -699,7 +699,18 @@ func (s *JobService) resolveWorker(ctx context.Context, workerID string) (domain
 		return domain.Worker{}, err
 	}
 	// Not a row id: treat it as the container's boot identity.
-	return s.workers.GetByContainerID(ctx, workerID)
+	w, err = s.workers.GetByContainerID(ctx, workerID)
+	if err == nil {
+		return w, nil
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return domain.Worker{}, err
+	}
+	// Still nothing: a worker booted with an explicit WORKER_ID announces its
+	// row name (the login desk does, because live-view tickets bind to that
+	// name). Without this fallback its heartbeats were rejected as unknown and
+	// the dashboard saw the machine as permanently idle.
+	return s.workers.GetByName(ctx, workerID)
 }
 
 // Claim is the handshake that makes a locally scaled worker usable. A container

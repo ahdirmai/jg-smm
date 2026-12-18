@@ -338,7 +338,7 @@ func (s *AccountService) OpenLiveView(ctx context.Context, accountID string) (Li
 	}
 
 	expires := TicketExpiry(s.clock.Now(), s.novncTicketTTL)
-	ticket, err := SignLiveViewTicket(s.novncSecret, ticketWorkerIdentity(worker), expires)
+	ticket, err := SignLiveViewTicket(s.novncSecret, worker.Name, expires)
 	if err != nil {
 		release()
 		return LiveView{}, err
