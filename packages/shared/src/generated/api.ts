@@ -1609,6 +1609,11 @@ export interface components {
             attempts: number;
             /** Format: date-time */
             scheduledAt: string;
+            /**
+             * Format: date-time
+             * @description When a worker began the current attempt. Null while the job is still queued.
+             */
+            startedAt?: string | null;
             error?: string | null;
             /** @description The comment text of the latest attempt, once dispatched. */
             renderedText?: string | null;

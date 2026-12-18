@@ -694,6 +694,27 @@ export default function ActionsPage() {
                         >
                           {row.job.attempts}×
                         </span>
+                        {/* When the worker actually began the attempt. Pinned
+                            to WIB so the SSR HTML and the hydrated client agree
+                            (the container runs UTC, the operator reads WIB). */}
+                        <span
+                          className="hidden w-24 shrink-0 text-right text-xs tabular-nums text-muted-foreground md:inline"
+                          title={
+                            row.job.startedAt
+                              ? `Started ${new Date(row.job.startedAt).toLocaleString()}`
+                              : 'Not started yet'
+                          }
+                        >
+                          {row.job.startedAt
+                            ? new Date(row.job.startedAt).toLocaleString('id-ID', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                timeZone: 'Asia/Jakarta',
+                              })
+                            : '—'}
+                        </span>
                         {/* Only meaningful while queued: a finished job's
                             scheduled_at is history. Absolute time on hover so
                             "in 42s" stays readable without losing the instant. */}

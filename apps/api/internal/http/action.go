@@ -236,6 +236,9 @@ func jobToDTO(j domain.ActionJob) oapigen.ActionJob {
 		Attempts:    j.Attempts,
 		ScheduledAt: j.ScheduledAt,
 	}
+	if j.StartedAt != nil {
+		row.StartedAt = nullable.NewNullableWithValue(*j.StartedAt)
+	}
 	if j.Error != "" {
 		row.Error = nullable.NewNullableWithValue(j.Error)
 	}

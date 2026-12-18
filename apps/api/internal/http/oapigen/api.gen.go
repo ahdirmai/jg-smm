@@ -367,6 +367,9 @@ type ActionJob struct {
 	RenderedText nullable.Nullable[string] `json:"renderedText,omitempty"`
 	ScheduledAt  time.Time                 `json:"scheduledAt"`
 
+	// StartedAt When a worker began the current attempt. Null while the job is still queued.
+	StartedAt nullable.Nullable[time.Time] `json:"startedAt,omitempty"`
+
 	// Status The queue-side status; the verdict lives on the attempt.
 	Status   JobStatus `json:"status"`
 	TargetId string    `json:"targetId"`

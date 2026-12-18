@@ -2780,6 +2780,11 @@ components:
         scheduledAt:
           type: string
           format: date-time
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: When a worker began the current attempt. Null while the job is still queued.
         error:
           type: string
           nullable: true
