@@ -294,10 +294,11 @@ export function CommentComposer({
           {accounts.length - draftCount} template.
         </span>
       </div>
-      {/* One card per account, scrolled inside the section: a 50-account batch
-          stays a fixed-height panel instead of a wall of textareas. */}
+      {/* Three cards per row on wide screens, scrolled inside the section: a
+          50-account batch stays a fixed-height panel instead of a wall of
+          textareas. */}
       <div
-        className="max-h-80 space-y-2 overflow-y-auto rounded-xl border border-border/60 bg-background/40 p-2 [scrollbar-width:thin]"
+        className="grid max-h-80 grid-cols-1 gap-2 overflow-y-auto rounded-xl border border-border/60 bg-background/40 p-2 sm:grid-cols-2 lg:grid-cols-3 [scrollbar-width:thin]"
         role="group"
         aria-label="Comment drafts per account"
       >
@@ -323,22 +324,6 @@ export function CommentComposer({
                 >
                   {hasDraft ? 'custom' : 'template'}
                 </span>
-                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                  {value.length}/{maxTextLen}
-                </span>
-                {accounts.length > 1 ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 shrink-0 px-1.5 text-[11px]"
-                    onClick={() => onApplyAll(value)}
-                    disabled={!hasDraft}
-                    title="Copy this draft to every selected account"
-                  >
-                    Apply to all
-                  </Button>
-                ) : null}
               </div>
               <Textarea
                 rows={2}
@@ -348,6 +333,26 @@ export function CommentComposer({
                 onChange={(e) => onText(a.id, e.target.value)}
                 aria-label={`Comment for @${a.username}`}
               />
+              {/* Counter and the copy-out sit under the field: three cards per
+                  row leave the header too narrow for them. */}
+              <div className="mt-1 flex items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                <span className="tabular-nums">
+                  {value.length}/{maxTextLen}
+                </span>
+                {accounts.length > 1 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-5 px-1 text-[10px]"
+                    onClick={() => onApplyAll(value)}
+                    disabled={!hasDraft}
+                    title="Copy this draft to every selected account"
+                  >
+                    Apply to all
+                  </Button>
+                ) : null}
+              </div>
             </div>
           );
         })}
