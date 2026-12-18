@@ -306,10 +306,10 @@ services:
     expose:
       - '6080'
     ports:
-      - '6080'
+      - '127.0.0.1::6080'
       # RPC ingress. Published so `WORKER_POOL_ENDPOINTS=...|http://host:8090`
       # also works for a pool running on the host instead of in this network.
-      - '8090'
+      - 127.0.0.1::8090
     # Same ceilings the docker provisioner hard-codes on dashboard-created
     # containers (apps/api/internal/adapter/dockerprovisioner): a headful
     # Chromium stack idles ~85MiB and spikes to ~460MiB, so these absorb the
@@ -318,6 +318,14 @@ services:
     mem_limit: 4g
     pids_limit: 256
     shm_size: 512m
+
+  # Dedicated login worker. Login is serial and pinned, so it must not share
+  # containers with the action fleet (see LOGIN_WORKER_NAME).
+  login:
+    extends:
+      service: worker
+    container_name: smm-login-01
+    profiles: ['fleet']
 
   web:
     build:
