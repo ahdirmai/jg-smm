@@ -183,7 +183,7 @@ services:
       # background scheduler stays off unless SCRAPE_INTERVAL_SECONDS is set.
       APIFY_TOKEN: ${APIFY_TOKEN:-}
       APIFY_BASE_URL: ${APIFY_BASE_URL:-https://api.apify.com/v2}
-      APIFY_ACTOR_PREFIX: ${APIFY_ACTOR_PREFIX:-~smm}
+      APIFY_ACTOR_PREFIX: ${APIFY_ACTOR_PREFIX:-apify}
       # Keyword-search actors are full ids, not prefix-derived: each platform's
       # search actor lives under a different Apify namespace. Pinned explicitly
       # so a config default change cannot silently swap the actor out from under
