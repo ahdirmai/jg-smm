@@ -347,3 +347,109 @@ func TestGenerateCustomPromptIncludedAndValidated(t *testing.T) {
 		t.Fatalf("oversized custom prompt: want ErrValidation, got %v", err)
 	}
 }
+
+// Auto length must spell out one length per candidate, in order. Told only
+// "vary", the model reliably returned N medium clones.
+func TestGenerateAutoLengthPlanPerCandidate(t *testing.T) {
+	c := &capturingLLM{}
+	g := NewCommentGenerator(c, nil, nil)
+	if _, err := g.Generate(context.Background(), GenerateInput{
+		PostText: "a post",
+		Mode:     CommentModeSupport,
+		Count:    3,
+		Length:   CommentLengthAuto,
+	}); err != nil {
+		t.Fatalf("Generate(auto, count=3): %v", err)
+	}
+	for _, want := range []string{
+		"1. short: 3-7 words",
+		"2. medium: one sentence, 8-16 words",
+		"3. long: 2-3 sentences, 25-45 words",
+	} {
+		if !strings.Contains(c.user, want) {
+			t.Errorf("auto plan missing %q\nprompt: %s", want, c.user)
+		}
+	}
+
+	// A lone candidate gets medium: a three-word comment reads as an
+	// afterthought when it is the only thing posted.
+	single := &capturingLLM{}
+	if _, err := NewCommentGenerator(single, nil, nil).Generate(context.Background(), GenerateInput{
+		PostText: "a post",
+		Mode:     CommentModeSupport,
+		Count:    1,
+		Length:   CommentLengthAuto,
+	}); err != nil {
+		t.Fatalf("Generate(auto, count=1): %v", err)
+	}
+	if !strings.Contains(single.user, "1. medium: one sentence") {
+		t.Errorf("single auto candidate must be medium:\n%s", single.user)
+	}
+}
+
+func TestVariedLengths(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want bool
+	}{
+		{"all short", []string{"keren bgt", "mantap", "setuju banget"}, false},
+		{
+			"spans buckets",
+			[]string{
+				"keren bgt",
+				"setuju, hilirisasi lokal yang paling terasa buat petani sekitar",
+				strings.Repeat("kata ", 25),
+			},
+			true,
+		},
+	}
+	for _, tc := range cases {
+		if got := variedLengths(tc.in); got != tc.want {
+			t.Errorf("%s: variedLengths=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// scriptedLLM answers each call with the next scripted reply, so a test can
+// exercise the corrective retry without a live model.
+type scriptedLLM struct {
+	calls   int
+	replies []string
+}
+
+func (s *scriptedLLM) Available() bool { return true }
+
+func (s *scriptedLLM) Complete(_ context.Context, _, _ string, _ float64, _ int) (string, error) {
+	reply := s.replies[len(s.replies)-1]
+	if s.calls < len(s.replies) {
+		reply = s.replies[s.calls]
+	}
+	s.calls++
+	return reply, nil
+}
+
+// A flat first answer is re-asked once against the plan; the varied second
+// answer is what the operator gets.
+func TestGenerateAutoRetriesAFlatBatchOnce(t *testing.T) {
+	llm := &scriptedLLM{replies: []string{
+		"keren bgt\nmantap\nsetuju banget",
+		"keren bgt\nsetuju, hilirisasi lokal yang paling terasa buat petani sekitar\n" + strings.Repeat("ini pemikiran yang bagus dan masuk akal sekali. ", 3),
+	}}
+	g := NewCommentGenerator(llm, nil, nil)
+	got, err := g.Generate(context.Background(), GenerateInput{
+		PostText: "a post",
+		Mode:     CommentModeSupport,
+		Count:    3,
+		Length:   CommentLengthAuto,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if llm.calls != 2 {
+		t.Fatalf("calls = %d, want 2 (one retry)", llm.calls)
+	}
+	if !variedLengths(got) {
+		t.Errorf("result did not take the varied retry: %v", got)
+	}
+}

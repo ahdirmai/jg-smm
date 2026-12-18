@@ -245,7 +245,7 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 	} else {
 		task = fmt.Sprintf(
 			"Write %d distinct comment candidate(s) for the post above. %s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the comment, no numbering. Reply with one comment per line and nothing else.",
-			in.Count, stance, lengthInstruction(in.Length),
+			in.Count, stance, lengthInstruction(in.Length, in.Count),
 		)
 		if in.ReplyTo != nil && strings.TrimSpace(in.ReplyTo.Text) != "" {
 			handle := strings.TrimPrefix(strings.TrimSpace(in.ReplyTo.Handle), "@")
@@ -258,7 +258,7 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 			)
 			task = fmt.Sprintf(
 				"Write %d distinct reply candidate(s) for the post above.%s\nLength: %s. Rules: sound like a real person typing in a comment section, not a brand account: vary the wording so no two candidates start the same way, write naturally, no hashtags, no em dashes and no en dashes (never use the — or – character: use a comma, a colon or a full stop instead), no quotes around the reply, no numbering. Reply with one reply per line and nothing else.",
-				in.Count, target, lengthInstruction(in.Length),
+				in.Count, target, lengthInstruction(in.Length, in.Count),
 			)
 		}
 	}
@@ -296,29 +296,48 @@ func (g *CommentGenerator) Generate(ctx context.Context, in GenerateInput) ([]st
 		return nil, err
 	}
 
-	candidates := make([]string, 0, in.Count)
-	seen := map[string]struct{}{}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		line = strings.Trim(line, "\"•*- ")
-		line = normaliseDashes(line)
-		if line == "" || len(line) < 2 {
-			continue
+	parse := func(raw string) []string {
+		candidates := make([]string, 0, in.Count)
+		seen := map[string]struct{}{}
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			line = strings.Trim(line, "\"•*- ")
+			line = normaliseDashes(line)
+			if line == "" || len(line) < 2 {
+				continue
+			}
+			if len(line) > MaxCommentTextLen {
+				line = line[:MaxCommentTextLen]
+			}
+			if _, hit := domain.MatchBanned(line, g.banned); hit {
+				continue
+			}
+			lower := strings.ToLower(line)
+			if _, dup := seen[lower]; dup {
+				continue
+			}
+			seen[lower] = struct{}{}
+			candidates = append(candidates, line)
+			if len(candidates) == in.Count {
+				break
+			}
 		}
-		if len(line) > MaxCommentTextLen {
-			line = line[:MaxCommentTextLen]
-		}
-		if _, hit := domain.MatchBanned(line, g.banned); hit {
-			continue
-		}
-		lower := strings.ToLower(line)
-		if _, dup := seen[lower]; dup {
-			continue
-		}
-		seen[lower] = struct{}{}
-		candidates = append(candidates, line)
-		if len(candidates) == in.Count {
-			break
+		return candidates
+	}
+
+	candidates := parse(out)
+	// Auto length only pays off if it arrives. When the model flat-lined every
+	// candidate to one size, ask once more against the numbered plan; a second
+	// flat answer is returned as-is rather than spending more tokens.
+	if in.Length == CommentLengthAuto &&
+		in.Style != CommentStyleEmojiOnly &&
+		len(candidates) >= 3 &&
+		!variedLengths(candidates) {
+		retryUser := user + "\nYour previous attempt gave every candidate the same length. Write them again, strictly following the numbered plan above: one short line, then medium, then long."
+		if again, retryErr := g.llm.Complete(ctx, system, retryUser, 0.9, tokenBudget(in.Count)); retryErr == nil {
+			if retried := parse(again); len(retried) > 0 && variedLengths(retried) {
+				candidates = retried
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -368,11 +387,59 @@ func authorSuffix(handle string) string {
 	return ""
 }
 
-// lengthInstruction turns the length setting into one prompt line.
-func lengthInstruction(l CommentLength) string {
+// autoPlan is the per-candidate length ladder behind the "auto" setting.
+// Cycling short -> medium -> long is what makes a batch read like a real
+// thread: told only "vary", the model reliably returns N medium lines.
+func autoPlan(count int) []string {
+	if count <= 1 {
+		return []string{"medium: one sentence, 8-16 words"}
+	}
+	buckets := []string{
+		"short: 3-7 words, a quick reaction, no second clause",
+		"medium: one sentence, 8-16 words",
+		"long: 2-3 sentences, 25-45 words, one real thought",
+	}
+	out := make([]string, 0, count)
+	for i := range count {
+		out = append(out, buckets[i%len(buckets)])
+	}
+	return out
+}
+
+// variedLengths reports whether a batch actually spans more than one length
+// bucket. Word count is the cheap proxy: the plan's boundaries (7/16 words) are
+// what the prompt asks for, and a batch whose lines all land in one bucket did
+// not follow it.
+func variedLengths(candidates []string) bool {
+	seen := map[int]struct{}{}
+	for _, c := range candidates {
+		words := len(strings.Fields(c))
+		switch {
+		case words <= 7:
+			seen[0] = struct{}{}
+		case words <= 16:
+			seen[1] = struct{}{}
+		default:
+			seen[2] = struct{}{}
+		}
+	}
+	return len(seen) > 1
+}
+
+// lengthInstruction turns the length setting into one prompt line. Auto takes
+// the batch size and spells out one length per candidate, in order: a single
+// "vary the length" sentence left the model writing N clones of the same
+// medium comment.
+func lengthInstruction(l CommentLength, count int) string {
 	switch l {
 	case CommentLengthAuto:
-		return "auto (mixed): vary length naturally across candidates so the thread looks organic: mix quick short replies (a few words to one short sentence), medium comments (1-2 sentences), and longer thoughts (2-3 sentences) depending on what feels natural"
+		var b strings.Builder
+		b.WriteString("auto (mixed): vary length naturally across candidates so the thread looks organic. Use this plan one line per candidate, in order, without merging or skipping a step:")
+		for i, step := range autoPlan(count) {
+			fmt.Fprintf(&b, "\n%d. %s", i+1, step)
+		}
+		b.WriteString("\nA short line stays short: never pad it with a second clause. A long line must actually carry two or three sentences.")
+		return b.String()
 	case CommentLengthShort:
 		return "short: one sentence, a few words, the way a quick reply reads"
 	case CommentLengthLong:
