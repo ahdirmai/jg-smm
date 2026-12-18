@@ -629,7 +629,9 @@ func (s *JobService) RecordHeartbeat(ctx context.Context, r HeartbeatRecord) err
 	}
 
 	hb := domain.Heartbeat{
-		WorkerID: r.WorkerID,
+		// Worker rows are keyed by uuid; r.WorkerID is the text identity the
+		// worker announces (worker-<containerId>). Persist the resolved row id.
+		WorkerID: w.ID,
 		TS:       s.clock.Now(),
 		CPU:      r.CPU,
 		Mem:      r.Mem,
