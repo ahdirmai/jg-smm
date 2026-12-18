@@ -359,7 +359,7 @@ func Load() (Config, error) {
 
 		ApifyBaseURL:     env("APIFY_BASE_URL", "https://api.apify.com/v2"),
 		ApifyToken:       os.Getenv("APIFY_TOKEN"),
-		ApifyActorPrefix: env("APIFY_ACTOR_PREFIX", "~smm"),
+		ApifyActorPrefix: env("APIFY_ACTOR_PREFIX", "apify"),
 		// Full ids: the search actors live under different Apify namespaces.
 		ApifySearchActorInstagram: env("APIFY_SEARCH_ACTOR_INSTAGRAM", "sasky/instagram-keyword-posts-urls-scraper"),
 		ApifySearchActorThreads:   env("APIFY_SEARCH_ACTOR_THREADS", "futurizerush/meta-threads-scraper"),
