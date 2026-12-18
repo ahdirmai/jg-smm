@@ -326,6 +326,13 @@ services:
       service: worker
     container_name: smm-login-01
     profiles: ['fleet']
+    # Fixed loopback ports, unlike the scaled fleet's random ones: the host
+    # nginx fronts this desk at /novnc-login/ (page, assets, gated socket) and
+    # validates every ticket against the worker's own /internal/verify-ticket.
+    # A random port would break the upstream on every recreate.
+    ports: !override
+      - '127.0.0.1:24201:6080'
+      - '127.0.0.1:24202:8090'
 
   web:
     build:
