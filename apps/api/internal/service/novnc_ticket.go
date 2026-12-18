@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ahdirmai/jg-smm/apps/api/internal/domain"
 )
 
 // ErrTicketInvalid is returned by Verify for a malformed, mis-signed, wrongly
@@ -25,6 +27,19 @@ var ErrTicketInvalid = errors.New("live-view ticket invalid or expired")
 // fleet's INTERNAL_API_SECRET, minted per click, checked by nginx auth_request
 // and again by the worker itself. It is bound to the worker name so a ticket
 // for worker-03 cannot open worker-07.
+
+// ticketWorkerIdentity is the name a live-view ticket binds to. The worker
+// verifies the ticket against the identity it booted with (WORKER_ID, or
+// worker-<hostname> on compose), which is NOT always the row name: a compose
+// fleet's rows are smm-worker-1 while the machine announces worker-<hostname>.
+// Binding the row name made every WebSocket fail the worker's own check (403)
+// even though nginx had already accepted the ticket segment.
+func ticketWorkerIdentity(w domain.Worker) string {
+	if w.ContainerID != nil && *w.ContainerID != "" {
+		return *w.ContainerID
+	}
+	return w.Name
+}
 
 // SignLiveViewTicket mints "<expUnix>.<workerName>.<hex HMAC-SHA256>".
 func SignLiveViewTicket(secret, workerName string, expiresAt time.Time) (string, error) {

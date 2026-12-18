@@ -364,7 +364,7 @@ func (s *ContainerService) OpenWorkerLiveView(ctx context.Context, workerID stri
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	ticket, err := SignLiveViewTicket(s.novncSecret, w.Name, TicketExpiry(s.clock.Now(), ttl))
+	ticket, err := SignLiveViewTicket(s.novncSecret, ticketWorkerIdentity(w), TicketExpiry(s.clock.Now(), ttl))
 	if err != nil {
 		return "", fmt.Errorf("container service: sign live-view ticket: %w", err)
 	}
