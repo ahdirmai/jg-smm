@@ -185,7 +185,7 @@ LIMIT $2 OFFSET $3;
 SELECT DISTINCT aj.account_id::text
 FROM action_job AS aj
 JOIN target AS t ON t.id = aj.target_id
-WHERE aj.type = 'action_comment'
+WHERE aj.type = 'ACTION_COMMENT'
   AND aj.status = 'SUCCESS'
   -- Query strings are noise: the enqueue path stores the URL the operator
   -- pasted (utm_* and all) while the dashboard may offer the canonical one.
