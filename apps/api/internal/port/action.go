@@ -48,6 +48,10 @@ type ActionStore interface {
 	ListActionJobs(ctx context.Context, limit, offset *int) ([]domain.ActionJob, error)
 	ListActionJobsByStatus(ctx context.Context, status domain.JobStatus, limit, offset *int) ([]domain.ActionJob, error)
 	ListActionJobsByAccount(ctx context.Context, accountID string, limit, offset *int) ([]domain.ActionJob, error)
+	// ListCommentedAccountIDsByTargetURL reports which accounts already landed a
+	// comment on this target. The URL is matched without its query string, so
+	// the dashboard's canonical link and the operator's pasted one agree.
+	ListCommentedAccountIDsByTargetURL(ctx context.Context, targetURL string) ([]string, error)
 	// SweepStaleRunningJobs requeues jobs stuck in RUNNING for longer than
 	// staleAfter. A worker that dies before its callback leaves no other
 	// writer, so without this a job is stranded in "Verifying" permanently.

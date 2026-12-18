@@ -305,6 +305,10 @@ type Querier interface {
 	// "show paused variants" toggle; the pool a pick draws from is always active-only
 	// (see PickForTarget).
 	ListCommentTemplates(ctx context.Context, arg ListCommentTemplatesParams) ([]CommentTemplate, error)
+	// Accounts that already landed a comment on this target. A second comment from
+	// the same account is a duplicate post, and nothing downstream prevents one, so
+	// the form has to know this BEFORE it queues another batch.
+	ListCommentedAccountIDsByTargetURL(ctx context.Context, targetUrl string) ([]string, error)
 	ListCommentsByPost(ctx context.Context, arg ListCommentsByPostParams) ([]Comment, error)
 	// Comments with no verdict yet, for the backfill path. Ordered oldest-first so
 	// a bounded backfill drains a post in insertion order and a rerun picks up

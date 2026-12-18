@@ -31,6 +31,8 @@ type fakeActionStore struct {
 	// cancels so a test can distinguish the two operator paths.
 	cancelled     []string
 	cancelledBulk int
+	// commented maps a target URL to the accounts that already commented on it.
+	commented map[string][]string
 }
 
 type completedJob struct {
@@ -266,6 +268,9 @@ func (f *fakeActionStore) ListActionJobsByStatus(_ context.Context, status domai
 }
 func (f *fakeActionStore) ListActionJobsByAccount(_ context.Context, accountID string, limit, offset *int) ([]domain.ActionJob, error) {
 	return nil, nil
+}
+func (f *fakeActionStore) ListCommentedAccountIDsByTargetURL(_ context.Context, targetURL string) ([]string, error) {
+	return f.commented[targetURL], nil
 }
 func (f *fakeActionStore) LatestActionLogsByJobs(_ context.Context, jobIDs []string) ([]domain.ActionLog, error) {
 	want := make(map[string]bool, len(jobIDs))

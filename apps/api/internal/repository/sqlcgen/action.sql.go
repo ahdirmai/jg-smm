@@ -577,6 +577,41 @@ func (q *Queries) ListActionLogsByJob(ctx context.Context, actionJobID pgtype.UU
 	return items, nil
 }
 
+const listCommentedAccountIDsByTargetURL = `-- name: ListCommentedAccountIDsByTargetURL :many
+SELECT DISTINCT aj.account_id::text
+FROM action_job AS aj
+JOIN target AS t ON t.id = aj.target_id
+WHERE aj.type = 'action_comment'
+  AND aj.status = 'SUCCESS'
+  -- Query strings are noise: the enqueue path stores the URL the operator
+  -- pasted (utm_* and all) while the dashboard may offer the canonical one.
+  AND rtrim(split_part(t.external_id, '?', 1), '/')
+    = rtrim(split_part($1::text, '?', 1), '/')
+`
+
+// Accounts that already landed a comment on this target. A second comment from
+// the same account is a duplicate post, and nothing downstream prevents one, so
+// the form has to know this BEFORE it queues another batch.
+func (q *Queries) ListCommentedAccountIDsByTargetURL(ctx context.Context, targetUrl string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listCommentedAccountIDsByTargetURL, targetUrl)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var aj_account_id string
+		if err := rows.Scan(&aj_account_id); err != nil {
+			return nil, err
+		}
+		items = append(items, aj_account_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const requeueFailedActionJob = `-- name: RequeueFailedActionJob :one
 UPDATE action_job
 SET status       = 'PENDING',

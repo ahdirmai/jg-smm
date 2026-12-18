@@ -483,6 +483,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ items }),
     }),
+  // Accounts that already landed a comment on this target (hand-rolled shape,
+  // outside the OpenAPI contract like the batch endpoints). Used to mark them
+  // in the picker so a batch cannot comment twice from the same account.
+  commentedAccounts: (targetUrl: string, signal?: AbortSignal) =>
+    request<{ accountIds: string[] }>(
+      `/api/actions/commented?targetUrl=${encodeURIComponent(targetUrl)}`,
+      signal ? { signal } : undefined,
+    ),
   // Manual retry of one FAILED job. Server rejects anything else (400), so the
   // button only needs to be enabled for failed rows.
   retryAction: (jobId: string) =>

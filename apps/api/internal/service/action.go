@@ -413,6 +413,17 @@ func (s *ActionService) GetBatchStatus(ctx context.Context, id string) (BatchSta
 	return BatchStatus{Batch: b, ByStatus: byStatus, Missing: missing}, nil
 }
 
+// CommentedAccounts reports which accounts already landed a comment on this
+// target. Read-only: it exists so the form can mark them before a second batch
+// duplicates a comment the platform already has.
+func (s *ActionService) CommentedAccounts(ctx context.Context, targetURL string) ([]string, error) {
+	targetURL = strings.TrimSpace(targetURL)
+	if targetURL == "" {
+		return nil, fmt.Errorf("%w: targetUrl is required", domain.ErrValidation)
+	}
+	return s.actions.ListCommentedAccountIDsByTargetURL(ctx, targetURL)
+}
+
 // Retry puts a failed job back in the queue for another attempt. Only a
 // terminal FAILED job is retryable: re-queueing a PENDING/RUNNING one would
 // hand the same work to a second worker, and re-queueing a SUCCESS would repeat

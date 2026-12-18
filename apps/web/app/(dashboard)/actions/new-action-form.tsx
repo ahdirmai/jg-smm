@@ -203,6 +203,10 @@ export const NewActionForm = forwardRef<
   const [scraping, setScraping] = useState(false);
   const [scrape, setScrape] = useState<ScrapeTargetResponse | null>(null);
   const [scrapeError, setScrapeError] = useState<string | null>(null);
+  // Accounts that already landed a comment on this target (SUCCESS only). The
+  // picker and the composer badge them: a second comment from the same account
+  // is a duplicate post, and nothing downstream rejects it.
+  const [commented, setCommented] = useState<Record<string, boolean>>({});
 
   // Step 3: action + targets.
   const [flow, setFlow] = useState<Flow | null>(null);
@@ -275,6 +279,7 @@ export const NewActionForm = forwardRef<
     setManualReplyUrl('');
     setSelected({});
     setText({});
+    setCommented({});
     setScrapeError(null);
     setResult(null);
     setError(null);
@@ -295,6 +300,21 @@ export const NewActionForm = forwardRef<
     setUrl(value);
     if (scrape) resetSetup();
   }
+
+  // Badges are advisory: a failed lookup (or an unscraped URL) leaves them
+  // empty rather than blocking the form.
+  const refreshCommented = useCallback(async (target: string) => {
+    if (!target.trim()) {
+      setCommented({});
+      return;
+    }
+    try {
+      const { accountIds } = await api.commentedAccounts(target.trim());
+      setCommented(Object.fromEntries(accountIds.map((id) => [id, true])));
+    } catch {
+      setCommented({});
+    }
+  }, []);
 
   // One scrape runner: explicit args so a history pick (platform/url set in
   // the same tick) scrapes the right post, not the previous state values.
@@ -322,13 +342,14 @@ export const NewActionForm = forwardRef<
         // A fresh target resets per-account selections.
         setSelected({});
         setText({});
+        void refreshCommented(u);
       } catch (e) {
         setScrapeError(e instanceof Error ? e.message : 'Scrape failed');
       } finally {
         setScraping(false);
       }
     },
-    [onScraped],
+    [onScraped, refreshCommented],
   );
 
   function runScrape() {
@@ -443,6 +464,7 @@ export const NewActionForm = forwardRef<
       cached: true,
     });
     setFlow(flow ?? null);
+    void refreshCommented(postPermalink(post) ?? '');
     void api
       .listPostComments(post.id, { limit: 100 })
       .then((r) => {
@@ -454,7 +476,7 @@ export const NewActionForm = forwardRef<
         // Comment bodies are optional for a comment/like target. Keep the
         // stored post usable instead of blocking the action on a read failure.
       });
-  }, []);
+  }, [refreshCommented]);
   useImperativeHandle(ref, () => ({ loadPost, loadStoredPost }), [loadPost, loadStoredPost]);
 
   // A reply needs an addressable target: either a picked comment with a
@@ -525,6 +547,9 @@ export const NewActionForm = forwardRef<
       );
       setSelected({});
       setText({});
+      // An account that just queued a comment is not "commented" yet, but the
+      // lookup is cheap and picks up anything that landed concurrently.
+      void refreshCommented(targetUrl);
       onEnqueued?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Enqueue failed');
@@ -912,6 +937,7 @@ export const NewActionForm = forwardRef<
                           query={accountQuery}
                           onQuery={setAccountQuery}
                           maxBatch={MAX_BATCH}
+                          commented={commented}
                         />
                       )}
                     </div>
@@ -938,6 +964,7 @@ export const NewActionForm = forwardRef<
                     onText={(id, value) => setText((s2) => ({ ...s2, [id]: value }))}
                     onApplyAll={applyTextToAll}
                     maxTextLen={MAX_COMMENT_LEN}
+                    commented={commented}
                     placeholder={
                       flow === 'reply'
                         ? 'Write the reply for this account...'

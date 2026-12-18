@@ -178,6 +178,20 @@ WHERE account_id = $1
 ORDER BY scheduled_at DESC
 LIMIT $2 OFFSET $3;
 
+-- name: ListCommentedAccountIDsByTargetURL :many
+-- Accounts that already landed a comment on this target. A second comment from
+-- the same account is a duplicate post, and nothing downstream prevents one, so
+-- the form has to know this BEFORE it queues another batch.
+SELECT DISTINCT aj.account_id::text
+FROM action_job AS aj
+JOIN target AS t ON t.id = aj.target_id
+WHERE aj.type = 'action_comment'
+  AND aj.status = 'SUCCESS'
+  -- Query strings are noise: the enqueue path stores the URL the operator
+  -- pasted (utm_* and all) while the dashboard may offer the canonical one.
+  AND rtrim(split_part(t.external_id, '?', 1), '/')
+    = rtrim(split_part(sqlc.arg(target_url)::text, '?', 1), '/');
+
 -- name: UpsertActionLog :one
 -- The upsert heart of the callback path. A worker first reports RUNNING (no
 -- screenshot yet, no verdict) and later the terminal verdict on the SAME row:

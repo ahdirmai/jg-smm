@@ -260,6 +260,18 @@ func (r *ActionRepo) ListActionJobsByAccount(ctx context.Context, accountID stri
 	return out, nil
 }
 
+// ListCommentedAccountIDsByTargetURL answers "who already commented here" for
+// the action form. Only SUCCESS rows count: a PENDING or FAILED attempt did not
+// land a comment, and marking it would push the operator off the account that
+// still needs one.
+func (r *ActionRepo) ListCommentedAccountIDsByTargetURL(ctx context.Context, targetURL string) ([]string, error) {
+	ids, err := r.q.ListCommentedAccountIDsByTargetURL(ctx, targetURL)
+	if err != nil {
+		return nil, fmt.Errorf("repository.action.ListCommentedAccountIDsByTargetURL: %w", err)
+	}
+	return ids, nil
+}
+
 // ---------------------------------------------------------------------------
 // action logs
 // ---------------------------------------------------------------------------

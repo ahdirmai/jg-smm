@@ -24,7 +24,7 @@ import {
   Textarea,
 } from '@smm/ui';
 import { Search } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import type { Account } from '@/lib/api';
 import { useVirtualRowWindow } from '@/lib/hooks/use-virtual-window';
@@ -42,6 +42,8 @@ export type AccountPickerProps = {
   query: string;
   onQuery: (q: string) => void;
   maxBatch: number;
+  /** Accounts that already landed a comment on the target being written for. */
+  commented?: Record<string, boolean>;
 };
 
 export function AccountPicker({
@@ -53,11 +55,20 @@ export function AccountPicker({
   query,
   onQuery,
   maxBatch,
+  commented,
 }: AccountPickerProps) {
   const selectedIds = useMemo(
     () => accounts.filter((a) => selected[a.id]).map((a) => a.id),
     [accounts, selected],
   );
+  // "Select N": the batch size typed by the operator, clamped to the cap.
+  const [count, setCount] = useState('');
+
+  function selectCount() {
+    const want = Math.min(Math.max(Number.parseInt(count, 10) || 0, 1), maxBatch);
+    if (want <= 0 || filtered.length === 0) return;
+    onSelectAll(filtered.slice(0, want).map((a) => a.id));
+  }
 
   // Cities come from the accounts that can actually act, so the menu never
   // offers a city with zero selectable accounts. Selection is not dropped when
@@ -128,6 +139,33 @@ export function AccountPicker({
           <span className="text-muted-foreground"> · max {maxBatch}</span>
         </span>
         <div className="flex items-center gap-1">
+          <Input
+            type="number"
+            min={1}
+            max={maxBatch}
+            value={count}
+            onChange={(e) => setCount(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              // The form submits on Enter; the count only picks accounts.
+              e.preventDefault();
+              selectCount();
+            }}
+            placeholder="N"
+            aria-label="How many accounts to select"
+            className="h-7 w-16 text-xs"
+            disabled={filtered.length === 0}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={selectCount}
+            disabled={filtered.length === 0 || !count.trim()}
+            title="Select the first N accounts of the current filter"
+          >
+            Select N
+          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -186,6 +224,11 @@ export function AccountPicker({
                       className="size-4 shrink-0 accent-primary"
                     />
                     <span className="min-w-0 flex-1 truncate font-medium">@{a.username}</span>
+                    {commented?.[a.id] ? (
+                      <span className="shrink-0 rounded-full bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success">
+                        commented
+                      </span>
+                    ) : null}
                     {a.location ? (
                       <span className="hidden max-w-[42%] truncate text-xs text-muted-foreground sm:inline">
                         {a.location}
@@ -220,6 +263,8 @@ export type CommentComposerProps = {
   onApplyAll: (value: string) => void;
   maxTextLen: number;
   placeholder: string;
+  /** Accounts that already landed a comment on the target being written for. */
+  commented?: Record<string, boolean>;
 };
 
 export function CommentComposer({
@@ -229,25 +274,8 @@ export function CommentComposer({
   onApplyAll,
   maxTextLen,
   placeholder,
+  commented,
 }: CommentComposerProps) {
-  const [activeId, setActiveId] = useState<string | null>(accounts[0]?.id ?? null);
-  const [applied, setApplied] = useState(false);
-
-  // Removing the active account must not leave the editor pointing at a row
-  // that is no longer in the batch.
-  useEffect(() => {
-    setActiveId((current) =>
-      current && accounts.some((a) => a.id === current) ? current : (accounts[0]?.id ?? null),
-    );
-  }, [accounts]);
-
-  const active = accounts.find((a) => a.id === activeId) ?? accounts[0] ?? null;
-  const activeText = active ? (text[active.id] ?? '') : '';
-
-  useEffect(() => {
-    setApplied(false);
-  }, [activeId, activeText]);
-
   if (accounts.length === 0) {
     return (
       <p className="rounded-lg border border-dashed border-border/70 p-3 text-sm text-muted-foreground">
@@ -257,82 +285,72 @@ export function CommentComposer({
   }
 
   const draftCount = accounts.filter((a) => (text[a.id] ?? '').trim().length > 0).length;
-  const templateCount = accounts.length - draftCount;
 
   return (
-    <div className="space-y-2.5">
-      <div
-        className="flex gap-1 overflow-x-auto pb-1 [scrollbar-width:thin]"
-        role="group"
-        aria-label="Choose an account to edit"
-      >
-        {accounts.map((a) => {
-          const current = a.id === active?.id;
-          const hasDraft = (text[a.id] ?? '').trim().length > 0;
-          return (
-            <button
-              key={a.id}
-              type="button"
-              aria-pressed={current}
-              onClick={() => setActiveId(a.id)}
-              title={`@${a.username}: ${hasDraft ? 'custom draft' : 'template pool'}`}
-              className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
-                current
-                  ? 'border-primary/40 bg-primary/10 text-foreground'
-                  : 'border-border/60 text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
-              }`}
-            >
-              <span
-                className={`size-1.5 rounded-full ${hasDraft ? 'bg-success' : 'bg-border'}`}
-                aria-label={hasDraft ? 'Custom draft set' : 'Uses template pool'}
-              />
-              <span className="max-w-[150px] truncate">@{a.username}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div>
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <p className="truncate text-xs font-medium">@{active?.username}</p>
-          <div className="flex shrink-0 items-center gap-2">
-            {accounts.length > 1 ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 px-2 text-xs"
-                onClick={() => {
-                  onApplyAll(activeText);
-                  setApplied(true);
-                }}
-              >
-                Apply to all {accounts.length}
-              </Button>
-            ) : null}
-            <span className="text-[11px] tabular-nums text-muted-foreground">
-              {activeText.length}/{maxTextLen}
-            </span>
-          </div>
-        </div>
-        <Textarea
-          rows={4}
-          maxLength={maxTextLen}
-          placeholder={placeholder}
-          value={activeText}
-          onChange={(e) => active && onText(active.id, e.target.value)}
-          aria-label={`Comment for @${active?.username ?? 'selected account'}`}
-        />
-      </div>
-
+    <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>
-          Blank uses the template pool. {draftCount} custom
-          {templateCount > 0 ? ` · ${templateCount} template` : ''}.
+          Blank uses the template pool. {draftCount} custom ·{' '}
+          {accounts.length - draftCount} template.
         </span>
-        <span role="status" className="text-success">
-          {applied ? `Copied to ${accounts.length} accounts.` : ''}
-        </span>
+      </div>
+      {/* One card per account, scrolled inside the section: a 50-account batch
+          stays a fixed-height panel instead of a wall of textareas. */}
+      <div
+        className="max-h-80 space-y-2 overflow-y-auto rounded-xl border border-border/60 bg-background/40 p-2 [scrollbar-width:thin]"
+        role="group"
+        aria-label="Comment drafts per account"
+      >
+        {accounts.map((a) => {
+          const value = text[a.id] ?? '';
+          const hasDraft = value.trim().length > 0;
+          return (
+            <div
+              key={a.id}
+              className={`rounded-lg border p-2 transition-colors ${
+                hasDraft ? 'border-primary/30 bg-primary/5' : 'border-border/60'
+              }`}
+            >
+              <div className="mb-1 flex items-center gap-1.5">
+                <span className="min-w-0 flex-1 truncate text-xs font-medium">@{a.username}</span>
+                {commented?.[a.id] ? (
+                  <span className="shrink-0 rounded-full bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success">
+                    commented
+                  </span>
+                ) : null}
+                <span
+                  className={`shrink-0 text-[10px] ${hasDraft ? 'text-success' : 'text-muted-foreground'}`}
+                >
+                  {hasDraft ? 'custom' : 'template'}
+                </span>
+                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                  {value.length}/{maxTextLen}
+                </span>
+                {accounts.length > 1 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 shrink-0 px-1.5 text-[11px]"
+                    onClick={() => onApplyAll(value)}
+                    disabled={!hasDraft}
+                    title="Copy this draft to every selected account"
+                  >
+                    Apply to all
+                  </Button>
+                ) : null}
+              </div>
+              <Textarea
+                rows={2}
+                maxLength={maxTextLen}
+                placeholder={placeholder}
+                value={value}
+                onChange={(e) => onText(a.id, e.target.value)}
+                aria-label={`Comment for @${a.username}`}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );

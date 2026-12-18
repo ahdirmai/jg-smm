@@ -33,6 +33,10 @@ func NewActionHandler(actions *service.ActionService) *ActionHandler {
 func (h *ActionHandler) Register(g *echo.Group) {
 	g.POST("/actions", h.enqueue, RequirePermission(domain.PermAct))
 	g.GET("/actions", h.list)
+	// Which accounts already commented on a target, so the form can mark them
+	// before queueing another batch. Registered before the "/actions/:jobId"
+	// shapes so the literal path wins.
+	g.GET("/actions/commented", h.commentedAccounts)
 	// Batch monitoring: each enqueue call is recorded as a unit.
 	g.GET("/actions/batches", h.listBatches)
 	g.GET("/actions/batches/:batchId", h.getBatch)
@@ -185,6 +189,20 @@ func (h *ActionHandler) list(c echo.Context) error {
 		out = append(out, row)
 	}
 	return c.JSON(http.StatusOK, oapigen.ActionJobList{Actions: out})
+}
+
+// commentedAccounts reports the accounts that already landed a comment on the
+// target named by ?targetUrl=. Shape is hand-rolled (like the batch endpoints):
+// it is a small lookup for the form's badges, not a contract entity.
+func (h *ActionHandler) commentedAccounts(c echo.Context) error {
+	if h.actions == nil {
+		return echo.NewHTTPError(http.StatusServiceUnavailable, "action service unavailable")
+	}
+	ids, err := h.actions.CommentedAccounts(c.Request().Context(), c.QueryParam("targetUrl"))
+	if err != nil {
+		return actionError(err)
+	}
+	return c.JSON(http.StatusOK, map[string]any{"accountIds": ids})
 }
 
 // listBatches returns recent enqueue batches (monitoring), newest first. Shape
