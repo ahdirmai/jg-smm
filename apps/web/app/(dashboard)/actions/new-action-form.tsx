@@ -39,7 +39,15 @@ import {
   Search,
 } from 'lucide-react';
 import Link from 'next/link';
-import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
 import {
   api,
@@ -264,6 +272,26 @@ export const NewActionForm = forwardRef<
     () => platformAccounts.filter((a) => selected[a.id]),
     [platformAccounts, selected],
   );
+
+  // The comment flow opens on the accounts that have not commented on this
+  // target yet — the default the operator expects after loading a post.
+  // `commentedKey` changes only when the badge set itself changes (a scrape or
+  // an enqueue), so a manual edit of the selection is never overwritten.
+  const commentedKey = useMemo(
+    () =>
+      Object.keys(commented)
+        .filter((id) => commented[id])
+        .sort()
+        .join(','),
+    [commented],
+  );
+  useEffect(() => {
+    if (flow !== 'comment' || !url.trim()) return;
+    const ready = platformAccounts.filter((a) => !commented[a.id]);
+    if (ready.length === 0) return;
+    setSelected(Object.fromEntries(ready.slice(0, MAX_BATCH).map((a) => [a.id, true])));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flow, url, platform, commentedKey]);
 
   // A scraped target is tied to its platform and URL. Editing either one
   // invalidates the preview, the action, the selected accounts and the drafts;

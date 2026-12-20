@@ -63,12 +63,12 @@ export function AccountPicker({
   );
   // "Select N": the batch size typed by the operator, clamped to the cap.
   const [count, setCount] = useState('');
-
-  function selectCount() {
-    const want = Math.min(Math.max(Number.parseInt(count, 10) || 0, 1), maxBatch);
-    if (want <= 0 || filtered.length === 0) return;
-    onSelectAll(filtered.slice(0, want).map((a) => a.id));
-  }
+  // Which slice of the filtered list to pick. Default is uncommented: the
+  // first thing an operator wants after opening a post is the accounts that
+  // have not landed a comment on it yet.
+  const [pickMode, setPickMode] = useState<'uncommented' | 'from_bottom' | 'random'>(
+    'uncommented',
+  );
 
   // Cities come from the accounts that can actually act, so the menu never
   // offers a city with zero selectable accounts. Selection is not dropped when
@@ -94,6 +94,38 @@ export function AccountPicker({
       );
     });
   }, [accounts, activeCity, query]);
+
+  const uncommented = useMemo(
+    () => filtered.filter((a) => !commented?.[a.id]),
+    [filtered, commented],
+  );
+
+  function applyPick() {
+    const parsed = Number.parseInt(count, 10);
+    const want = Math.min(Math.max(Number.isFinite(parsed) && parsed > 0 ? parsed : maxBatch, 1), maxBatch);
+    let pool = filtered;
+    if (pickMode === 'uncommented') pool = uncommented;
+    if (pool.length === 0) return;
+    let picks: Account[];
+    if (pickMode === 'from_bottom') {
+      picks = pool.slice(Math.max(0, pool.length - want));
+    } else if (pickMode === 'random') {
+      const shuffled = [...pool];
+      for (let i = shuffled.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const a = shuffled[i];
+        const b = shuffled[j];
+        if (a && b) {
+          shuffled[i] = b;
+          shuffled[j] = a;
+        }
+      }
+      picks = shuffled.slice(0, want);
+    } else {
+      picks = pool.slice(0, want);
+    }
+    onSelectAll(picks.map((a) => a.id));
+  }
 
   const { ref, slice, offset, total } = useAccountWindow(filtered.length);
   const overCap = selectedIds.length > maxBatch;
@@ -149,22 +181,45 @@ export function AccountPicker({
               if (e.key !== 'Enter') return;
               // The form submits on Enter; the count only picks accounts.
               e.preventDefault();
-              selectCount();
+              applyPick();
             }}
             placeholder="N"
             aria-label="How many accounts to select"
             className="h-7 w-16 text-xs"
             disabled={filtered.length === 0}
           />
+          <Select
+            value={pickMode}
+            onValueChange={(v) => setPickMode(v as typeof pickMode)}
+          >
+            <SelectTrigger className="h-7 w-40 text-xs" aria-label="Which accounts to pick">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="uncommented">Not commented yet</SelectItem>
+              <SelectItem value="from_bottom">From the bottom</SelectItem>
+              <SelectItem value="random">Random</SelectItem>
+            </SelectContent>
+          </Select>
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            onClick={selectCount}
-            disabled={filtered.length === 0 || !count.trim()}
-            title="Select the first N accounts of the current filter"
+            onClick={applyPick}
+            disabled={
+              filtered.length === 0 ||
+              !count.trim() ||
+              (pickMode === 'uncommented' && uncommented.length === 0)
+            }
+            title={
+              pickMode === 'uncommented'
+                ? 'Pick N accounts that have not commented on this target yet'
+                : pickMode === 'from_bottom'
+                  ? 'Pick the last N accounts of the current filter'
+                  : 'Pick N random accounts from the current filter'
+            }
           >
-            Select N
+            Pick
           </Button>
           <Button
             type="button"
