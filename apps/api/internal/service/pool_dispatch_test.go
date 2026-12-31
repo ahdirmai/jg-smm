@@ -59,7 +59,7 @@ type fakeSlots struct {
 
 func newFakeSlots() *fakeSlots { return &fakeSlots{held: map[string]string{}} }
 
-func (f *fakeSlots) AcquireWorkerSlot(_ context.Context, accountID string, candidates []domain.Worker, _ port.SlotKind, allowFallback bool, _ time.Duration) (domain.Worker, error) {
+func (f *fakeSlots) AcquireWorkerSlot(_ context.Context, accountID string, candidates []domain.Worker, _ port.SlotKind, allowFallback bool, _ time.Duration, _ ...string) (domain.Worker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastPin = !allowFallback
@@ -80,7 +80,7 @@ func (f *fakeSlots) AcquireWorkerSlot(_ context.Context, accountID string, candi
 	return domain.Worker{}, domain.ErrUnavailable
 }
 
-func (f *fakeSlots) ReleaseWorkerSlot(_ context.Context, workerID, accountID string) error {
+func (f *fakeSlots) ReleaseWorkerSlot(_ context.Context, workerID, accountID string, _ ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.held[workerID] == accountID {

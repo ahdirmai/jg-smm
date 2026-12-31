@@ -9,7 +9,7 @@
  * comment counts only when its text is visible in the feed, and a like counts
  * only when the button state changed. No verified signal ⇒ no SUCCESS.
  */
-import type { BrowserContext, Locator, Page } from 'playwright';
+import type { BrowserContext, Locator, Page, Route } from 'playwright';
 
 import type { Platform } from '@smm/shared';
 
@@ -29,6 +29,7 @@ export interface DomDeps {
   page: Page;
   sel: SelectorSet;
   job: ActionJob;
+  platform?: Platform;
   /** Injectable for deterministic tests. */
   pollMs?: number;
   now?: () => number;
@@ -37,6 +38,38 @@ export interface DomDeps {
 /** How long to wait for a bounced permalink to inject its post link / to route. */
 const DEEPLINK_RECOVER_MS = 8_000;
 const DEEPLINK_POLL_MS = 400;
+const INSTAGRAM_SHELL_TIMEOUT_MS = 15_000;
+const INSTAGRAM_LOGIN_FIELD =
+  'input[name="username"]:visible, input[name="password"]:visible, input[type="password"]:visible';
+const INSTAGRAM_SPLASH_ERROR = 'timeout: page stuck on splash screen (proxy slow or unreachable)';
+const INSTAGRAM_WRONG_POST_ERROR = 'target unavailable: the requested Instagram permalink did not open';
+const LOGIN_REQUIRED_ERROR = 'auth: login required (session expired or login wall)';
+
+function instagramUrl(url: string): URL | undefined {
+  try {
+    const parsed = new URL(url);
+    if (/^https?:$/.test(parsed.protocol) && /^(?:(?:www|m)\.)?instagram\.com$/i.test(parsed.hostname)) {
+      return parsed;
+    }
+  } catch {
+    // Leave unsupported URLs to Playwright's usual navigation/error path.
+  }
+  return undefined;
+}
+
+/** Resolve bare Reel post links to the lightweight post layout. */
+export function instagramPostUrl(url: string): string {
+  const parsed = instagramUrl(url);
+  if (!parsed || !/^\/reels?\/[\w-]+\/?$/.test(parsed.pathname)) return url;
+  parsed.pathname = parsed.pathname.replace(/^\/reels?\//, '/p/');
+  return parsed.href;
+}
+
+/** Compare the full post/comment chain. A query, prefix, or different post cannot prove a landing. */
+function instagramPermalinkKey(url: string): string | undefined {
+  const path = instagramUrl(url)?.pathname;
+  return /^\/(?:p|reels?|tv)\/([\w-]+(?:\/c\/[\w-]+)*)\/?$/.exec(path ?? '')?.[1];
+}
 
 /** The post shortcode in a Meta permalink (IG `/p|reel|tv/<code>`, Threads `/post/<code>`). */
 export function postShortcode(url: string): string | undefined {
@@ -148,11 +181,19 @@ export async function dismissMetaAccountModal(page: Page): Promise<boolean> {
  * target post's own link into that feed (`injected_media_ids`). A full
  * `page.goto` can only ever cold-boot, so it never lands on the post. When we
  * bounce, click the injected link: that is a client-side route, which the SPA
- * resolves to the standalone post view. IG lands on the permalink directly, so
- * the URL already carries the shortcode and this is a no-op there.
+ * resolves to the standalone post view. Instagram checks hydration and the
+ * exact permalink separately in waitForInstagramPost.
  */
-export async function openPost(page: Page, url: string, timeoutMs = 60_000): Promise<void> {
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+export async function openPost(
+  page: Page,
+  url: string,
+  timeoutMs = 60_000,
+  platform?: Platform,
+): Promise<void> {
+  const target = platform === 'instagram' ? instagramPostUrl(url) : url;
+  await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+
+  if (platform === 'instagram') return;
 
   const short = postShortcode(url);
   if (!short) return;
@@ -235,6 +276,45 @@ export async function needsLogin(page: Page): Promise<boolean> {
     .locator('input[name="verificationCode"], input[autocomplete="one-time-code"]')
     .count();
   return count > 0;
+}
+
+async function instagramNeedsLogin(page: Page): Promise<boolean> {
+  return (await needsLogin(page)) || (await page.locator(INSTAGRAM_LOGIN_FIELD).count()) > 0;
+}
+
+async function waitForInstagramPost(d: DomDeps, timeoutMs?: number): Promise<string | undefined> {
+  const { page, job } = d;
+  const expected = instagramPermalinkKey(job.targetUrl);
+  const deadline = Date.now() + INSTAGRAM_SHELL_TIMEOUT_MS;
+  let continued = false;
+
+  for (;;) {
+    if (await instagramNeedsLogin(page)) return LOGIN_REQUIRED_ERROR;
+    if (await pageUnavailable(page)) return TARGET_UNAVAILABLE_ERROR;
+    const current = instagramPermalinkKey(page.url());
+    const onPost = current !== undefined && current === expected;
+    if ((await page.locator('main:visible, article:visible, [role="main"]:visible').count()) > 0) {
+      if (onPost) {
+        await dismissMetaAccountModal(page);
+        return undefined;
+      }
+      if (current) return INSTAGRAM_WRONG_POST_ERROR;
+    }
+    if (!continued && instagramUrl(page.url())?.pathname === '/') {
+      const chooser = page
+        .locator('button:visible, div[role="button"]:visible, a:visible')
+        .filter({ hasText: /^\s*Continue\s*$/ });
+      if ((await chooser.count()) === 1 && (await chooser.click({ timeout: 2_000 }).then(() => true).catch(() => false))) {
+        continued = true;
+        await openPost(page, job.targetUrl, timeoutMs, 'instagram');
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) {
+      return onPost ? INSTAGRAM_SPLASH_ERROR : INSTAGRAM_WRONG_POST_ERROR;
+    }
+    await sleep(250);
+  }
 }
 
 /**
@@ -472,6 +552,19 @@ export async function likeComment(d: DomDeps): Promise<AdapterResult> {
 const COMPOSER_OPEN_TIMEOUT_MS = 8_000;
 /** A quick first look: on a permalink the composer is usually already mounted. */
 const COMPOSER_PROBE_MS = 1_000;
+const RELOAD_DELAY_MS = 2_500;
+const RELOAD_NAVIGATION_MS = 3_000;
+const RELOAD_VERIFY_MS = 5_000;
+const AMBIGUOUS_COMMENT_ERROR =
+  'comment submission could not be confirmed. The comment may already be posted';
+const INSTAGRAM_COMMENT_DIALOG =
+  '[role="dialog"]:is([aria-label="Comments" i], [aria-label="Komentar" i], ' +
+  ':not([aria-label]):has(:is(h1,h2,h3,[role="heading"]):is(:text-is("Comments"), :text-is("Komentar")))):visible';
+const INSTAGRAM_POST_ARTICLE = 'article:not(article article):not([role="dialog"] *):visible';
+const INSTAGRAM_MAIN = ':is(main,[role="main"]):not(:has(article)):visible';
+const INSTAGRAM_COMMENT_TRIGGER =
+  ':is(button,[role="button"]):is([aria-label="Comment"], [aria-label="Komentari"], ' +
+  ':has(svg:is([aria-label="Comment"], [aria-label="Komentari"]))):not([role="dialog"] *):visible';
 /** How long to wait for IG to pre-fill the "@mention" after opening a reply. */
 const MENTION_TIMEOUT_MS = 5_000;
 /**
@@ -518,19 +611,25 @@ export async function commentOnPost(d: DomDeps, text: string): Promise<AdapterRe
   // comment, so an already-rendered body is success. Only on a retry — on the
   // first attempt the body may legitimately contain the phrase in the caption.
   if (d.job.attempt > 1) {
-    const already = await waitForCommentText(d, text, 0);
-    if (already) return { ok: true, renderedText: already };
+    const already = d.platform === 'instagram'
+      ? (await instagramRenderedText(page, text).count()) > 0
+      : Boolean(await waitForCommentText(d, text, 0));
+    if (already) return { ok: true, renderedText: text };
   }
 
   // 1. The composer is usually already mounted on a permalink.
   let box = await findComposer(d, candidates, COMPOSER_PROBE_MS);
   // 2. If not, click the comment affordance to reveal/focus it, then re-hunt.
   if (!box && sel.commentButton) {
-    await page
-      .locator(sel.commentButton)
-      .first()
-      .click({ timeout: 5_000 })
-      .catch(() => undefined);
+    if (d.platform === 'instagram') {
+      const trigger = page.locator(`${INSTAGRAM_POST_ARTICLE}, ${INSTAGRAM_MAIN}`)
+        .locator(INSTAGRAM_COMMENT_TRIGGER);
+      if ((await trigger.count()) === 1) {
+        await trigger.click({ timeout: 5_000 }).catch(() => undefined);
+      }
+    } else {
+      await page.locator(sel.commentButton).first().click({ timeout: 5_000 }).catch(() => undefined);
+    }
     box = await findComposer(d, candidates, COMPOSER_OPEN_TIMEOUT_MS);
   }
   if (!box) return failShot(d, 'comment composer not found (even after opening it)');
@@ -551,6 +650,8 @@ async function fillAndSubmit(d: DomDeps, box: Locator, text: string): Promise<Ad
   await box.click({ timeout: 3_000 }).catch(() => undefined);
   await box.fill(text, { timeout: 5_000 });
 
+  if (d.platform === 'instagram') return submitInstagramComment(d, box, text, text);
+
   await box.press('Enter').catch(() => undefined);
   let rendered = await waitForCommentText(d, text, 3_000);
   if (!rendered && (await composerStillHas(box, text))) {
@@ -563,26 +664,109 @@ async function fillAndSubmit(d: DomDeps, box: Locator, text: string): Promise<Ad
       .first()
       .click({ timeout: 5_000 })
       .catch(() => undefined);
-    rendered = await waitForCommentText(d, text);
+    rendered = await waitForCommentText(d, text, RELOAD_VERIFY_MS);
   }
-  // The composer cleared but the feed had not rendered yet within the short
-  // per-attempt windows: give it the full verify budget before giving up, so a
-  // slow render is not misreported as a failure (which would trigger a retry
-  // and a duplicate comment).
   if (!rendered && !(await composerStillHas(box, text))) {
-    rendered = await waitForCommentText(d, text);
-  }
-  // IG can accept the comment while the current feed stays stale. A single
-  // reload still missed comments that propagated a little later, which marked
-  // a live comment FAILED (and invited a duplicate retry). Bounded reloads:
-  // the composer has cleared, so none of these re-submits.
-  for (let i = 0; !rendered && i < 3; i++) {
-    await sleep(5_000);
-    await openPost(page, d.job.targetUrl).catch(() => undefined);
-    rendered = await waitForCommentText(d, text);
+    rendered = await verifyAfterReload(d, () => waitForCommentText(d, text, RELOAD_VERIFY_MS));
+    if (!rendered) return failShot(d, AMBIGUOUS_COMMENT_ERROR);
   }
   if (!rendered) return failShot(d, 'comment not visible in feed (verification failed)');
   return { ok: true, renderedText: rendered };
+}
+
+/** Find a send control next to the composer, without searching the post or dialog as a whole. */
+async function instagramSubmitControl(box: Locator, selector: string): Promise<Locator | undefined> {
+  let parent = box;
+  for (let level = 0; level < 4; level++) {
+    parent = parent.locator('xpath=..');
+    if (await parent.locator('xpath=self::*[self::article or self::main or @role="dialog" or @role="main"]').count()) {
+      break;
+    }
+    if ((await parent.locator(':is(input:not([type="hidden"]), textarea, [contenteditable="true"]):visible').count()) > 1 ||
+        (await parent.locator('[role="dialog"], form').count()) > 0) {
+      break;
+    }
+    const controls = parent.locator(selector)
+      .filter({ hasText: /^\s*(?:Post|Posting|Kirim)\s*$/i })
+      .and(parent.locator(':visible'));
+    if ((await controls.count()) === 1) return controls;
+    if (await parent.locator('xpath=self::form').count()) break;
+  }
+  return undefined;
+}
+
+function instagramRenderedText(page: Page, text: string, fullText = text): Locator {
+  const post = page.locator(`${INSTAGRAM_POST_ARTICLE}, ${INSTAGRAM_MAIN}`);
+  const dialog = page.locator(INSTAGRAM_COMMENT_DIALOG);
+  const matching = (root: Locator): Locator => {
+    const actual = root.getByText(text, { exact: true });
+    return fullText === text ? actual : actual.or(root.getByText(fullText, { exact: true }));
+  };
+  return matching(post).and(page.locator(':not([role="dialog"] *)'))
+    .or(matching(dialog).and(page.locator(':not([role="dialog"] [role="dialog"] *)')))
+    .and(page.locator(':visible:not(:is(input, textarea, [contenteditable], [contenteditable] *))'));
+}
+
+/**
+ * A cleared editor can mean that Instagram received the write or that the UI
+ * discarded the editor. Verify a new visible occurrence on the target post,
+ * then give a cleared editor a bounded chance to show up on a refreshed feed.
+ */
+async function submitInstagramComment(
+  d: DomDeps,
+  box: Locator,
+  text: string,
+  fullText: string,
+): Promise<AdapterResult> {
+  const { page, sel, job } = d;
+  const expected = instagramPermalinkKey(job.targetUrl);
+  const visibleText = instagramRenderedText(page, text, fullText);
+  const baseline = await visibleText.count();
+  const control = sel.submitButton ? await instagramSubmitControl(box, sel.submitButton) : undefined;
+  if (await instagramNeedsLogin(page)) return failShot(d, LOGIN_REQUIRED_ERROR);
+  if (!expected || instagramPermalinkKey(page.url()) !== expected) {
+    return failShot(d, INSTAGRAM_WRONG_POST_ERROR);
+  }
+  if (!(await composerStillHas(box, text))) {
+    return failShot(d, 'comment composer changed before submission');
+  }
+
+  // Issue one submit. Some rollouts keep the filled draft visible until their
+  // write finishes, so its continued presence cannot safely trigger a second.
+  try {
+    if (control) await control.click({ timeout: 3_000 });
+    else await box.press('Enter', { timeout: 3_000 });
+
+    const verify = async (timeoutMs: number): Promise<string | undefined> => {
+      const found = await pollUntil(async () =>
+        instagramPermalinkKey(page.url()) === expected && (await visibleText.count()) > baseline,
+      d.pollMs ?? POLL_MS, timeoutMs, d.now);
+      return found ? fullText : undefined;
+    };
+    let rendered = await verify(3_000);
+    if (!rendered && (await composerValue(box)).trim() === '') {
+      rendered = await verifyAfterReload(d, () => verify(RELOAD_VERIFY_MS));
+    }
+    if (rendered) return { ok: true, renderedText: rendered };
+  } catch {
+    // An input error can occur after the browser dispatched the write.
+  }
+  return failShot(d, AMBIGUOUS_COMMENT_ERROR);
+}
+
+async function verifyAfterReload(
+  d: DomDeps,
+  verify: () => Promise<string | undefined>,
+): Promise<string | undefined> {
+  for (let i = 0; i < 2; i++) {
+    await sleep(RELOAD_DELAY_MS);
+    const opened = await openPost(d.page, d.job.targetUrl, RELOAD_NAVIGATION_MS, d.platform)
+      .then(() => true).catch(() => false);
+    if (!opened) continue;
+    const rendered = await verify();
+    if (rendered) return rendered;
+  }
+  return undefined;
 }
 
 /**
@@ -643,7 +827,13 @@ export async function replyToComment(d: DomDeps, text: string): Promise<AdapterR
   // from failing a reply that would otherwise have worked.
   const replyAffordance = sel.replyButton ?? sel.commentButton;
   if (replyAffordance) {
-    const target = page.locator(replyAffordance).first();
+    const replies = d.platform === 'instagram'
+      ? page.locator(`${INSTAGRAM_POST_ARTICLE}, ${INSTAGRAM_MAIN}`)
+          .locator(replyAffordance).and(page.locator(':visible:not([role="dialog"] *)'))
+          .or(page.locator(INSTAGRAM_COMMENT_DIALOG)
+            .locator(replyAffordance).and(page.locator(':visible:not([role="dialog"] [role="dialog"] *)')))
+      : page.locator(replyAffordance);
+    const target = replies.first();
     // Poll `count()` rather than `waitFor({state:'visible'})`: presence is the
     // signal (the affordance is in the DOM before it is clickable), and count()
     // is the one locator method every fake in the test suite implements. A
@@ -725,6 +915,7 @@ async function submitReply(
   rendered: string,
 ): Promise<AdapterResult> {
   const { page, sel } = d;
+  if (d.platform === 'instagram') return submitInstagramComment(d, box, text, rendered);
   await box.press('Enter').catch(() => undefined);
   let sent = await composerCleared(box, text, 3_000);
   if (!sent && sel.submitButton) {
@@ -779,9 +970,9 @@ async function waitForMention(
 
 /** Current composer contents (textarea value or contenteditable text). */
 async function composerValue(box: Locator): Promise<string> {
-  const val = await box.inputValue().catch(() => null);
+  const val = await box.inputValue({ timeout: 500 }).catch(() => null);
   if (val !== null) return val;
-  return await box.innerText().catch(() => '');
+  return await box.innerText({ timeout: 500 }).catch(() => '');
 }
 
 /** Poll until the composer no longer holds `text` (i.e. the submit landed). */
@@ -800,10 +991,7 @@ async function composerCleared(box: Locator, text: string, timeoutMs: number): P
  * retries so a landed comment is never posted twice.
  */
 async function composerStillHas(box: Locator, text: string): Promise<boolean> {
-  const val = await box.inputValue().catch(() => null);
-  if (val !== null) return val.includes(text);
-  const inner = await box.innerText().catch(() => '');
-  return inner.includes(text);
+  return (await composerValue(box)).includes(text);
 }
 
 /** The ordered composer candidates, preferring the explicit list over the single. */
@@ -837,17 +1025,42 @@ async function findComposer(
 ): Promise<Locator | undefined> {
   const started = (d.now ?? Date.now)();
   for (;;) {
-    for (const s of selectors) {
-      const loc = d.page.locator(s).first();
-      const present = await loc
-        .count()
-        .then((n) => n > 0)
-        .catch(() => false);
-      if (present) return loc;
+    if (d.platform === 'instagram') {
+      const box = await findInstagramComposer(d.page, selectors);
+      if (box) return box;
+    } else {
+      for (const s of selectors) {
+        const loc = d.page.locator(s).first();
+        const present = await loc.count().then((n) => n > 0).catch(() => false);
+        if (present) return loc;
+      }
     }
     if ((d.now ?? Date.now)() - started >= timeoutMs) return undefined;
     await sleep(d.pollMs ?? POLL_MS);
   }
+}
+
+async function findInstagramComposer(page: Page, selectors: string[]): Promise<Locator | undefined> {
+  const dialogs = page.locator(INSTAGRAM_COMMENT_DIALOG);
+  const articles = page.locator(INSTAGRAM_POST_ARTICLE);
+  const articleCount = await articles.count();
+  const outsideDialog = page.locator(':not([role="dialog"] *)');
+  const dialogEditors = dialogs
+    .locator(':is(input, textarea, [contenteditable="true"])')
+    .and(page.locator(':not([role="dialog"] [role="dialog"] *)'));
+  for (const selector of selectors) {
+    const candidate = `:is(${selector}):visible:not([readonly], [disabled])`;
+    let fields = dialogEditors.and(page.locator(candidate));
+    if (articleCount === 1) {
+      fields = fields.or(articles.locator(candidate).and(outsideDialog));
+    } else if (articleCount === 0 && /komentar|comment/.test(selector)) {
+      fields = fields.or(page.locator(INSTAGRAM_MAIN).locator(candidate).and(outsideDialog));
+    }
+    const count = await fields.count();
+    if (count === 1) return fields;
+    if (count > 1) return undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -925,21 +1138,19 @@ export async function runAction(
   opts: RunActionOptions = {},
 ): Promise<AdapterResult> {
   const page = await ctx.newPage();
-  const d: DomDeps = { page, sel: selectorsFor(platform), job };
+  const d: DomDeps = { page, sel: selectorsFor(platform), job, platform };
+  const mediaRoute = (route: Route): Promise<void> =>
+    route.request().resourceType() === 'media' ? route.abort() : route.fallback();
+  const blockMedia = ['like', 'comment', 'reply_comment', 'like_comment'].includes(job.action);
   try {
-    await openPost(page, job.targetUrl, opts.openTimeoutMs);
-    if (await needsLogin(page)) {
-      // "login required" + "session expired" are the AUTH needles (P3-12), so
-      // this lands as non-retryable no matter which the classifier hits first.
-      return await failShot(d, 'auth: login required (session expired or login wall)');
-    }
-    // The permalink resolved to Meta's "page isn't available" screen: the target
-    // is gone (or hidden from this account). Fail HERE rather than letting the
-    // action burn its timeout and report a selector miss — the like/comment
-    // flows would each poll their full bound on a page that can never satisfy
-    // them, and the operator would be told to fix a selector that is fine.
-    if (await pageUnavailable(page)) {
-      return await failShot(d, TARGET_UNAVAILABLE_ERROR);
+    if (blockMedia) await page.route('**/*', mediaRoute);
+    await openPost(page, job.targetUrl, opts.openTimeoutMs, platform);
+    if (platform === 'instagram') {
+      const error = await waitForInstagramPost(d, opts.openTimeoutMs);
+      if (error) return await failShot(d, error);
+    } else {
+      if (await needsLogin(page)) return await failShot(d, LOGIN_REQUIRED_ERROR);
+      if (await pageUnavailable(page)) return await failShot(d, TARGET_UNAVAILABLE_ERROR);
     }
     const result = await fn(d);
     if (!result.ok) return result;
@@ -959,6 +1170,7 @@ export async function runAction(
   } catch (err) {
     return await failShot(d, `action ${job.action} threw: ${(err as Error).message}`);
   } finally {
+    if (blockMedia) await page.unroute('**/*', mediaRoute).catch(() => undefined);
     await page.close().catch(() => undefined);
   }
 }

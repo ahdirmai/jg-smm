@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/ahdirmai/jg-smm/apps/api/internal/domain"
@@ -13,9 +15,10 @@ import (
 // to be implemented; the rest would panic if called, and they are not.
 type healthRPC struct {
 	port.WorkerRPC
-	busy  map[string]string
-	fail  map[string]error
-	pings []string
+	busy    map[string]string
+	fail    map[string]error
+	pingsMu sync.Mutex
+	pings   []string
 }
 
 func (h *healthRPC) BusyAccount(_ context.Context, endpoint string) (string, error) {
@@ -26,7 +29,9 @@ func (h *healthRPC) BusyAccount(_ context.Context, endpoint string) (string, err
 }
 
 func (h *healthRPC) PingKeepalive(_ context.Context, endpoint string) error {
+	h.pingsMu.Lock()
 	h.pings = append(h.pings, endpoint)
+	h.pingsMu.Unlock()
 	return h.fail[endpoint]
 }
 
@@ -75,7 +80,8 @@ func TestWakeWorkersPingsEveryEndpointAndReturnsHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wake: %v", err)
 	}
-	if len(rpc.pings) != 2 {
+	slices.Sort(rpc.pings)
+	if !slices.Equal(rpc.pings, []string{"https://rpc.one", "https://rpc.two"}) {
 		t.Fatalf("pings = %v, want both reachable endpoints", rpc.pings)
 	}
 	if len(health) != 3 {

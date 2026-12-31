@@ -23,6 +23,7 @@ WHERE id = $1;
 UPDATE action_job
 SET status     = 'RUNNING',
     started_at = now(),
+    dispatched_at = NULL,
     attempts   = attempts + 1,
     worker_id  = $2
 WHERE id = (
@@ -44,25 +45,46 @@ WHERE id = (
 RETURNING *;
 
 -- name: SweepStaleRunningJobs :execrows
--- One lost callback (OOM-killed worker, container evicted mid-action) leaves a
--- job RUNNING forever: ClaimNextActionJob only selects PENDING, and Retry only
--- accepts FAILED, so the queue shows it stuck in "Verifying" with no way out.
--- Requeue it; the attempt counter is already bumped, so the existing
--- max-attempts ceiling in the scheduler bounds how often this can fire.
+-- An unsent claim can be retried for free. If dispatch may have reached
+-- the worker, surface the unknown outcome without re-posting automatically.
 UPDATE action_job
-SET status       = 'PENDING',
-    scheduled_at = now()
-WHERE status     = 'RUNNING'
-  AND started_at < now() - make_interval(mins => $1::int);
+SET status       = CASE WHEN dispatched_at IS NULL THEN 'PENDING'::job_status
+                        ELSE 'FAILED'::job_status END,
+    scheduled_at = CASE WHEN dispatched_at IS NULL THEN now() ELSE scheduled_at END,
+    attempts     = CASE WHEN dispatched_at IS NULL THEN attempts - 1 ELSE attempts END,
+    finished_at  = CASE WHEN dispatched_at IS NULL THEN NULL ELSE now() END,
+    error        = CASE WHEN dispatched_at IS NULL THEN NULL
+                        ELSE 'Worker did not report a verdict; verify the action before retrying' END
+WHERE status = 'RUNNING'
+  AND COALESCE(dispatched_at, started_at) < now() - make_interval(mins => $1::int);
+
+-- name: MarkActionJobDispatched :execrows
+-- Persist the attempt and worker before handing an action to the transport.
+UPDATE action_job
+SET worker_id = sqlc.arg(worker_id),
+    dispatched_at = now()
+WHERE id = sqlc.arg(id)
+  AND attempts = sqlc.arg(attempt)
+  AND status = 'RUNNING'
+  AND dispatched_at IS NULL;
+
+-- name: RescheduleActionJobBeforeDispatch :one
+-- Undo a claim only if the caller knows this attempt was never delivered.
+UPDATE action_job
+SET status        = 'PENDING',
+    scheduled_at  = sqlc.arg(scheduled_at),
+    started_at    = NULL,
+    dispatched_at = NULL,
+    finished_at   = NULL,
+    attempts      = attempts - 1
+WHERE id = sqlc.arg(id)
+  AND attempts = sqlc.arg(attempt)
+  AND status = 'RUNNING'
+RETURNING *;
 
 -- name: CompleteActionJob :one
--- Terminal transition. The caller has already written the ActionLog row; this
--- only projects the verdict onto the job so the queue can be listed without
--- joining the log.
---
--- The status guard is load-bearing: /internal/* is machine ingress, so a
--- replayed or forged callback must not be able to re-open or re-grade a job
--- that already reached a terminal state.
+-- Terminal transition for a pre-dispatch failure. Worker callbacks use
+-- RecordActionAttempt to write the log and project their verdict together.
 UPDATE action_job
 SET status      = $2,
     finished_at = now(),
@@ -72,12 +94,8 @@ WHERE id = $1
 RETURNING *;
 
 -- name: RescheduleActionJob :one
--- Backoff/jitter path (P3-11): the attempt failed with a retryable class, so
--- the job goes back to PENDING at a future scheduled_at for the next tick.
--- Also serves "run pending now", where the row is already PENDING.
---
--- Same guard as CompleteActionJob: a SUCCESS/FAILED/CANCELLED job is terminal
--- and must never be pushed back into the queue.
+-- Set a queued job's schedule. The scheduler uses the attempt-guarded
+-- mutations for claims and callbacks.
 UPDATE action_job
 SET status       = 'PENDING',
     scheduled_at = $2,
@@ -87,29 +105,18 @@ WHERE id = $1
 RETURNING *;
 
 -- name: RequeueFailedActionJob :one
--- Manual operator retry. Deliberately separate from RescheduleActionJob:
--- that query's PENDING/RUNNING guard is the terminal-state guard that stops a
--- replayed callback from re-posting a finished action, and it must stay.
--- A retry is an explicit operator decision, so it may resurrect FAILED and
--- starts a fresh attempt budget.
+-- Manual operator retry keeps the attempt sequence unique for callbacks.
 UPDATE action_job
 SET status       = 'PENDING',
     scheduled_at = $2,
     started_at   = NULL,
+    dispatched_at = NULL,
     finished_at  = NULL,
     worker_id    = NULL,
     error        = NULL
 WHERE id = $1
   AND status = 'FAILED'
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id;
-
--- name: AssignActionJobWorker :exec
--- Records which pool worker actually accepted the pushed job. The legacy path
--- stamps worker_id in ClaimNextActionJob; the stateless path leases a worker
--- AFTER the claim, so the attribution is written here once the push succeeds.
-UPDATE action_job
-SET worker_id = $2
-WHERE id = $1;
+RETURNING *;
 
 -- name: SetActionJobTemplate :exec
 -- Records the pool variant a job's text came from. Written at dispatch, after
@@ -137,12 +144,13 @@ WHERE status = 'PENDING';
 -- that could still be claimed/completed is cancellable, so a replayed cancel
 -- cannot overwrite a verdict the worker already wrote. A RUNNING job is
 -- cancellable too: the update does not stop the worker mid-action, but it
--- makes the job terminal, so the callback is a no-op (the guard above) and
--- the stale-running sweep cannot requeue it.
+-- stops the stale-running sweep from requeuing it. A verified callback
+-- can still record the external action if this attempt was dispatched.
 UPDATE action_job
 SET status      = 'CANCELLED',
     finished_at = now(),
-    error       = 'Cancelled by operator'
+    error       = 'Cancelled by operator',
+    dispatched_at = CASE WHEN status = 'RUNNING' THEN dispatched_at ELSE NULL END
 WHERE id = $1
   AND status IN ('PENDING', 'RUNNING')
 RETURNING *;
@@ -215,6 +223,54 @@ SET status           = EXCLUDED.status,
     duration_ms      = EXCLUDED.duration_ms,
     ts               = now()
 RETURNING *;
+
+-- name: RecordActionAttempt :one
+-- Serialize against cancel, claim, sweep and other callbacks on the job row.
+-- The attempt log and its queue projection commit together. The log upsert
+-- only accepts the first terminal result and never changes it back to RUNNING.
+WITH candidate AS (
+    SELECT j.id, j.status, j.worker_id
+    FROM action_job j
+    WHERE j.id = sqlc.arg(job_id)
+      AND j.attempts = sqlc.arg(attempt)
+      AND j.dispatched_at IS NOT NULL
+      AND (j.status = 'RUNNING'
+           OR (j.status = 'CANCELLED' AND sqlc.arg(attempt_status)::attempt_status <> 'RUNNING'))
+    FOR UPDATE
+), recorded AS (
+    INSERT INTO action_log (
+        action_job_id, attempt, status, verified, worker_id, template_id,
+        rendered_text, response_excerpt, error_class, screenshot_url, duration_ms
+    )
+    SELECT candidate.id, sqlc.arg(attempt), sqlc.arg(attempt_status), sqlc.arg(verified),
+           COALESCE(sqlc.narg(worker_id)::uuid, candidate.worker_id), sqlc.narg(template_id)::uuid,
+           sqlc.arg(rendered_text)::text, sqlc.narg(response_excerpt)::text,
+           sqlc.narg(error_class)::text, sqlc.narg(screenshot_url)::text, sqlc.arg(duration_ms)::int
+    FROM candidate
+    ON CONFLICT (action_job_id, attempt) DO UPDATE
+    SET status           = EXCLUDED.status,
+        verified         = EXCLUDED.verified,
+        worker_id        = COALESCE(EXCLUDED.worker_id, action_log.worker_id),
+        template_id      = COALESCE(EXCLUDED.template_id, action_log.template_id),
+        rendered_text    = COALESCE(NULLIF(EXCLUDED.rendered_text, ''), action_log.rendered_text),
+        response_excerpt = COALESCE(EXCLUDED.response_excerpt, action_log.response_excerpt),
+        error_class      = EXCLUDED.error_class,
+        screenshot_url   = COALESCE(EXCLUDED.screenshot_url, action_log.screenshot_url),
+        duration_ms      = EXCLUDED.duration_ms,
+        ts               = now()
+    WHERE action_log.status = 'RUNNING' AND EXCLUDED.status <> 'RUNNING'
+    RETURNING action_log.*
+), projected AS (
+    UPDATE action_job j
+    SET status = sqlc.arg(job_status)::job_status,
+        scheduled_at = COALESCE(sqlc.narg(retry_at)::timestamptz, j.scheduled_at),
+        finished_at = CASE WHEN sqlc.arg(job_status)::job_status = 'PENDING' THEN NULL ELSE now() END,
+        error = sqlc.narg(job_error)::text
+    FROM candidate, recorded
+    WHERE j.id = candidate.id AND recorded.status <> 'RUNNING'
+      AND (candidate.status = 'RUNNING' OR (recorded.status = 'SUCCESS' AND recorded.verified))
+)
+SELECT EXISTS (SELECT 1 FROM recorded);
 
 -- name: GetActionLog :one
 -- The latest attempt of a job, by (job, attempt).

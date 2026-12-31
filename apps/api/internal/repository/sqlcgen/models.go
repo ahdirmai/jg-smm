@@ -807,19 +807,20 @@ type AccountSession struct {
 }
 
 type ActionJob struct {
-	ID          pgtype.UUID        `json:"id"`
-	Type        JobType            `json:"type"`
-	TargetID    pgtype.UUID        `json:"target_id"`
-	AccountID   pgtype.UUID        `json:"account_id"`
-	WorkerID    pgtype.UUID        `json:"worker_id"`
-	Status      JobStatus          `json:"status"`
-	ScheduledAt pgtype.Timestamptz `json:"scheduled_at"`
-	StartedAt   pgtype.Timestamptz `json:"started_at"`
-	FinishedAt  pgtype.Timestamptz `json:"finished_at"`
-	Attempts    int32              `json:"attempts"`
-	Error       *string            `json:"error"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	TemplateID  pgtype.UUID        `json:"template_id"`
+	ID           pgtype.UUID        `json:"id"`
+	Type         JobType            `json:"type"`
+	TargetID     pgtype.UUID        `json:"target_id"`
+	AccountID    pgtype.UUID        `json:"account_id"`
+	WorkerID     pgtype.UUID        `json:"worker_id"`
+	Status       JobStatus          `json:"status"`
+	ScheduledAt  pgtype.Timestamptz `json:"scheduled_at"`
+	StartedAt    pgtype.Timestamptz `json:"started_at"`
+	FinishedAt   pgtype.Timestamptz `json:"finished_at"`
+	Attempts     int32              `json:"attempts"`
+	Error        *string            `json:"error"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	TemplateID   pgtype.UUID        `json:"template_id"`
+	DispatchedAt pgtype.Timestamptz `json:"dispatched_at"`
 }
 
 type ActionLog struct {

@@ -58,11 +58,11 @@ func poolForAuth(probe *authReleaseProbe) *PoolDispatch {
 
 type slotsRecorder struct{ probe *authReleaseProbe }
 
-func (s slotsRecorder) AcquireWorkerSlot(context.Context, string, []domain.Worker, port.SlotKind, bool, time.Duration) (domain.Worker, error) {
+func (s slotsRecorder) AcquireWorkerSlot(context.Context, string, []domain.Worker, port.SlotKind, bool, time.Duration, ...string) (domain.Worker, error) {
 	return domain.Worker{}, domain.ErrUnavailable
 }
 
-func (s slotsRecorder) ReleaseWorkerSlot(_ context.Context, workerID, accountID string) error {
+func (s slotsRecorder) ReleaseWorkerSlot(_ context.Context, workerID, accountID string, _ ...string) error {
 	s.probe.releasedWorkers = append(s.probe.releasedWorkers, workerID+"@"+accountID)
 	return nil
 }

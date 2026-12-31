@@ -80,10 +80,14 @@ type ActionScheduler struct {
 	// leased pool worker instead of being queued on the account's container.
 	// nil keeps the legacy Redis pull path byte-for-byte.
 	pool *PoolDispatch
-	// pending holds the release func + push time of each pushed job, keyed by
-	// job id, until its verdict arrives. The leases (account lock + worker slot)
-	// must outlive the dispatch but not the job.
+	// pending ties each pooled lease to one dispatched attempt.
 	pending sync.Map
+	nudges  chan struct{}
+}
+
+type dispatchAttempt struct {
+	jobID   string
+	attempt int
 }
 
 type pendingDispatch struct {
@@ -91,29 +95,67 @@ type pendingDispatch struct {
 	pushedAt time.Time
 }
 
-// ReleaseJob runs and forgets the leases held for a pushed job. JobService calls
-// it on every terminal attempt; an id that was never pushed (legacy mode) is a
-// no-op.
-func (s *ActionScheduler) ReleaseJob(jobID string) {
-	if v, ok := s.pending.LoadAndDelete(jobID); ok {
-		v.(pendingDispatch).release()
+// Nudge schedules a pass without blocking the caller. The periodic tick still
+// covers future retries and jobs produced outside the action service.
+func (s *ActionScheduler) Nudge() {
+	select {
+	case s.nudges <- struct{}{}:
+	default:
 	}
 }
 
-// inFlightCount returns the number of currently pushed pooled jobs, expiring
-// any orphaned entry older than StaleRunningAfter so a lost callback can never
+// ReleaseJob hands back the leases for one completed attempt. Explicit and
+// definite failures also roll back the gates for that attempt, including when
+// it was dispatched before this process started.
+func (s *ActionScheduler) ReleaseJob(jobID string, attempt int, releaseGates bool) {
+	key := dispatchAttempt{jobID, attempt}
+	if releaseGates && s.cooldown != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		job, err := s.actions.GetActionJob(ctx, jobID)
+		if err != nil {
+			s.log.Warn("action: resolve job for cooldown release failed", "job", jobID, "err", err)
+		} else {
+			s.releaseGate(ctx, job.AccountID, accountPaceKey, key)
+			target, err := s.scrapes.GetTarget(ctx, job.TargetID)
+			if err != nil {
+				s.log.Warn("action: resolve target for cooldown release failed", "job", jobID, "err", err)
+			} else {
+				s.releaseGate(ctx, job.AccountID, target.URL, key)
+			}
+		}
+	}
+	s.releasePending(key)
+}
+
+func (s *ActionScheduler) releasePending(key dispatchAttempt) {
+	if v, ok := s.pending.LoadAndDelete(key); ok {
+		v.(pendingDispatch).release()
+		s.Nudge()
+	}
+}
+
+func (s *ActionScheduler) releaseGate(ctx context.Context, accountID, target string, key dispatchAttempt) {
+	if err := s.cooldown.Release(ctx, accountID, target, key.owner()); err != nil {
+		s.log.Warn("action: gate release failed", "job", key.jobID, "attempt", key.attempt, "err", err)
+	}
+}
+
+func (a dispatchAttempt) owner() string {
+	return fmt.Sprintf("%s:%d", a.jobID, a.attempt)
+}
+
+// inFlightCount expires orphaned attempt leases so a lost callback cannot
 // wedge the concurrency cap.
 func (s *ActionScheduler) inFlightCount(now time.Time) int {
 	n := 0
 	s.pending.Range(func(k, v any) bool {
 		entry := v.(pendingDispatch)
 		if now.Sub(entry.pushedAt) >= StaleRunningAfter {
-			if id, ok := k.(string); ok {
-				s.ReleaseJob(id)
-			}
-			return true
+			s.releasePending(k.(dispatchAttempt))
+		} else {
+			n++
 		}
-		n++
 		return true
 	})
 	return n
@@ -201,6 +243,7 @@ func NewActionScheduler(
 		cfg:       cfg,
 		clock:     cfg.Clock,
 		log:       cfg.Logger,
+		nudges:    make(chan struct{}, 1),
 	}
 }
 
@@ -219,10 +262,22 @@ func (s *ActionScheduler) Run(ctx context.Context, interval time.Duration) {
 			s.log.Info("action scheduler stopped")
 			return
 		case <-t.C:
-			if err := s.Tick(ctx); err != nil {
-				// One bad tick never kills the loop; the next tick retries.
-				s.log.Error("action scheduler tick failed", "err", err)
+		case <-s.nudges:
+			// Coalesce enqueue and completion notifications in a short window.
+			debounce := time.NewTimer(75 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				debounce.Stop()
+				return
+			case <-debounce.C:
 			}
+		}
+		select {
+		case <-s.nudges:
+		default:
+		}
+		if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
+			s.log.Error("action scheduler tick failed", "err", err)
 		}
 	}
 }
@@ -230,25 +285,19 @@ func (s *ActionScheduler) Run(ctx context.Context, interval time.Duration) {
 // Tick claims and dispatches as many due jobs as the budget allows. Exported so
 // tests exercise the policy without waiting on the ticker.
 func (s *ActionScheduler) Tick(ctx context.Context) error {
-	// Requeue jobs whose worker died before reporting back. A claim is the only
-	// writer that moves a job to RUNNING and only applyVerdict moves it out, so
-	// one lost callback used to strand it in "Verifying" forever — unclaimable
-	// (the claim query takes PENDING only) and un-retryable (Retry takes FAILED).
+	// Resolve claims left behind by a stopped scheduler or silent worker.
 	if n, err := s.actions.SweepStaleRunningJobs(ctx, StaleRunningAfter); err != nil {
 		// Never fatal: a sweep failure must not stop the tick from dispatching
 		// the jobs that are legitimately due.
 		s.log.Warn("action: stale-RUNNING sweep failed", "err", err)
 	} else if n > 0 {
-		s.log.Info("action: requeued stranded jobs", "count", n)
+		s.log.Info("action: resolved stranded jobs", "count", n)
 	}
 	limit := s.cfg.TickBudget
-	if s.pool != nil && s.cfg.MaxInFlight > 0 {
-		free := s.cfg.MaxInFlight - s.inFlightCount(s.clock())
-		if free <= 0 {
-			return nil
-		}
-		if free < limit {
-			limit = free
+	if s.pool != nil {
+		inFlight := s.inFlightCount(s.clock())
+		if s.cfg.MaxInFlight > 0 {
+			limit = min(limit, s.cfg.MaxInFlight-inFlight)
 		}
 	}
 	claimed := 0
@@ -283,7 +332,7 @@ func (s *ActionScheduler) claimAny(ctx context.Context) (domain.ActionJob, error
 	}
 	now := s.clock()
 	for _, job := range pending {
-		if !job.ScheduledAt.Before(now) {
+		if job.ScheduledAt.After(now) {
 			continue // not due yet (backoff/jitter window)
 		}
 		claimed, err := s.actions.ClaimNextActionJob(ctx, job.AccountID, job.WorkerID)
@@ -372,81 +421,82 @@ func (s *ActionScheduler) dispatchOne(ctx context.Context, job domain.ActionJob)
 		pooledWorker = w
 		pooledRelease = release
 	}
-	releasePool := func() {
+	key := dispatchAttempt{job.ID, job.Attempts}
+	targetClaimed, paceClaimed := false, false
+	requeue := func(delay time.Duration, reason string) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if targetClaimed {
+			s.releaseGate(cleanupCtx, job.AccountID, tgt.URL, key)
+		}
+		if paceClaimed {
+			s.releaseGate(cleanupCtx, job.AccountID, accountPaceKey, key)
+		}
 		if pooledRelease != nil {
 			pooledRelease()
-			pooledRelease = nil
 		}
+		s.reschedule(cleanupCtx, job, delay, reason)
 	}
 
-	// Gate 1: cooldown. A cooled-down target means we already acted on it
-	// recently; skipping now is the whole point of the gate.
+	// Gate 1: the target must be out of its cooldown window.
 	if s.cooldown != nil {
-		ok, err := s.cooldown.Acquire(ctx, job.AccountID, tgt.URL, s.cfg.Cooldown)
+		ok, err := s.cooldown.Acquire(ctx, job.AccountID, tgt.URL, key.owner(), s.cfg.Cooldown)
+		targetClaimed = ok || err != nil
 		if err != nil {
-			releasePool()
-			s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("cooldown gate: %v", err))
+			requeue(s.cfg.Cooldown, fmt.Sprintf("cooldown gate: %v", err))
 			return
 		}
 		if !ok {
-			releasePool()
-			s.reschedule(ctx, job, s.cfg.Cooldown, "target is cooling down")
+			requeue(s.cfg.Cooldown, "target is cooling down")
 			return
 		}
 	}
 
-	// Gate 2: per-account hourly budget for the platform (PRD F6.4: IG 30/hr,
-	// Threads 15/hr per account). Refused -> reschedule for the reset so the
-	// job does not loop tightly against a spent quota.
+	// Gate 2: per-account hourly budget for the platform.
 	if s.limits != nil {
 		limit := s.cfg.RateLimits[string(acc.Platform)]
 		ok, retryAfter, err := s.limits.Allow(ctx, job.AccountID, string(acc.Platform), limit, s.cfg.RateWindow)
 		if err != nil {
-			releasePool()
-			s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("rate limiter: %v", err))
+			requeue(s.cfg.Cooldown, fmt.Sprintf("rate limiter: %v", err))
 			return
 		}
 		if !ok {
-			releasePool()
 			delay := retryAfter
 			if delay <= 0 {
 				delay = s.cfg.RateWindow
 			}
-			s.reschedule(ctx, job, delay, "account rate budget spent")
+			requeue(delay, "account rate budget spent")
 			return
 		}
 	}
 
-	// Gate 3: per-account pacing. Claimed LAST, just before publish, so a job
-	// that fails an earlier gate never burns this account's pacing slot. Keyed
-	// on the account with a fixed sentinel (not the target), so it fires whether
-	// the last action was a like, a comment or a reply — the burst-velocity
-	// bound the per-target cooldown cannot give. Refused -> reschedule past the
-	// window rather than loop.
+	// Gate 3: minimum spacing between actions on the account.
 	if s.cooldown != nil && s.cfg.AccountPace > 0 {
-		ok, err := s.cooldown.Acquire(ctx, job.AccountID, accountPaceKey, s.cfg.AccountPace)
+		ok, err := s.cooldown.Acquire(ctx, job.AccountID, accountPaceKey, key.owner(), s.cfg.AccountPace)
+		paceClaimed = ok || err != nil
 		if err != nil {
-			releasePool()
-			s.reschedule(ctx, job, s.cfg.AccountPace, fmt.Sprintf("account pace gate: %v", err))
+			requeue(s.cfg.AccountPace, fmt.Sprintf("account pace gate: %v", err))
 			return
 		}
 		if !ok {
-			releasePool()
-			s.reschedule(ctx, job, s.cfg.AccountPace, "account is pacing (a recent action is still within the per-account window)")
+			requeue(s.cfg.AccountPace, "account is pacing (a recent action is still within the per-account window)")
 			return
 		}
 	}
 
 	var publishErr error
 	if pooled {
+		workerID = pooledWorker.ID
 		publishErr = s.pushPooled(ctx, job, acc, tgt, text, pooledWorker, pooledRelease)
 	} else {
 		publishErr = s.publish(ctx, job, acc, workerID, tgt, text)
 	}
 	if publishErr != nil {
-		// Transport down: the job was NOT delivered, so release the cooldown
-		// slot by simply letting it lapse (TTL is short) and requeue the job.
-		s.reschedule(ctx, job, s.cfg.Cooldown, fmt.Sprintf("publish: %v", publishErr))
+		if errors.Is(publishErr, port.ErrActionNotDispatched) {
+			requeue(s.cfg.Cooldown, fmt.Sprintf("publish: %v", publishErr))
+		} else {
+			s.log.Warn("action delivery uncertain; awaiting worker verdict", "job", job.ID, "worker", workerID, "attempt", job.Attempts, "err", publishErr)
+		}
 		return
 	}
 	s.log.Info("action published", "job", job.ID, "worker", workerID, "attempt", job.Attempts)
@@ -578,11 +628,11 @@ func (s *ActionScheduler) buildJob(ctx context.Context, job domain.ActionJob, ac
 // appends it to that worker's durable queue (FIFO).
 func (s *ActionScheduler) publish(ctx context.Context, job domain.ActionJob, acc domain.Account, workerID string, tgt domain.Target, text composedText) error {
 	if s.transport == nil {
-		return errors.New("transport not configured")
+		return fmt.Errorf("%w: transport not configured", port.ErrActionNotDispatched)
 	}
 	payload, err := json.Marshal(s.buildJob(ctx, job, acc, tgt, text))
 	if err != nil {
-		return fmt.Errorf("marshal action job: %w", err)
+		return fmt.Errorf("%w: marshal action job: %w", port.ErrActionNotDispatched, err)
 	}
 	// Wake BEFORE enqueueing. The queue is durable, so a container that starts
 	// a second later still drains it — but a container that stays PAUSED would
@@ -590,8 +640,11 @@ func (s *ActionScheduler) publish(ctx context.Context, job domain.ActionJob, acc
 	// backoff would blame the platform for it.
 	if s.waker != nil {
 		if err := s.waker.Wake(ctx, workerID); err != nil {
-			return fmt.Errorf("wake worker: %w", err)
+			return fmt.Errorf("%w: wake worker: %w", port.ErrActionNotDispatched, err)
 		}
+	}
+	if err := s.markDispatched(ctx, job, workerID); err != nil {
+		return err
 	}
 	if err := s.transport.Enqueue(ctx, workerID, payload); err != nil {
 		return fmt.Errorf("enqueue: %w", err)
@@ -600,16 +653,15 @@ func (s *ActionScheduler) publish(ctx context.Context, job domain.ActionJob, acc
 }
 
 // pushPooled pushes the job over HTTPS to an already-leased pool worker.
-// There is no queue and no waker: the request IS the wake. Ownership of
-// release transfers to s.pending on success; on any error release is called
-// before returning.
+// Register before sending because the worker can call back before Push returns.
+// On a definite rejection, forget the registration before the caller releases
+// the lease. An uncertain delivery keeps the registration for callback/sweep.
 func (s *ActionScheduler) pushPooled(ctx context.Context, job domain.ActionJob, acc domain.Account, tgt domain.Target, text composedText, worker domain.Worker, release func()) error {
 	payload := s.buildJob(ctx, job, acc, tgt, text)
 
 	spec, err := s.pool.RuntimeSpec(ctx, acc)
 	if err != nil {
-		release()
-		return err
+		return fmt.Errorf("%w: %w", port.ErrActionNotDispatched, err)
 	}
 	req := port.ExecuteActionRequest{
 		JobID:           payload.ID,
@@ -621,23 +673,27 @@ func (s *ActionScheduler) pushPooled(ctx context.Context, job domain.ActionJob, 
 		Attempt:         payload.Attempt,
 		Runtime:         spec,
 	}
-	if err := s.pool.Push(ctx, worker, req); err != nil {
-		// Nothing reached the worker: free both leases so the next tick can
-		// retry against a different machine.
-		release()
+	if err := s.markDispatched(ctx, job, worker.ID); err != nil {
 		return err
 	}
-	// Record the machine that accepted the push. ClaimNextActionJob ran before
-	// the pool lease, so worker_id was empty there; this is the attribution the
-	// queue history reads. A write failure must not fail the action that is
-	// already running, but it is logged because the row would otherwise lie.
-	if err := s.actions.AssignActionJobWorker(ctx, job.ID, worker.ID); err != nil {
-		s.log.Warn("action: record executing worker failed", "job", job.ID, "worker", worker.Name, "err", err)
+
+	key := dispatchAttempt{job.ID, job.Attempts}
+	s.pending.Store(key, pendingDispatch{release: release, pushedAt: s.clock()})
+	err = s.pool.Push(ctx, worker, req)
+	if errors.Is(err, port.ErrActionNotDispatched) {
+		// Roll back only while dispatch still owns the pending entry. If a
+		// callback already claimed it, its browser verdict takes precedence.
+		if _, pending := s.pending.LoadAndDelete(key); !pending {
+			return nil
+		}
 	}
-	// The verdict arrives by callback; JobService.RecordAttempt releases the
-	// leases when it does. Handing the release func over via the job id keeps
-	// the callback path free of scheduler state.
-	s.pending.Store(job.ID, pendingDispatch{release: release, pushedAt: s.clock()})
+	return err
+}
+
+func (s *ActionScheduler) markDispatched(ctx context.Context, job domain.ActionJob, workerID string) error {
+	if err := s.actions.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); err != nil {
+		return fmt.Errorf("%w: mark dispatch: %w", port.ErrActionNotDispatched, err)
+	}
 	return nil
 }
 
@@ -646,7 +702,10 @@ func (s *ActionScheduler) pushPooled(ctx context.Context, job domain.ActionJob, 
 // respected rather than polled.
 func (s *ActionScheduler) reschedule(ctx context.Context, job domain.ActionJob, delay time.Duration, reason string) {
 	at := s.clock().Add(delay)
-	if _, err := s.actions.RescheduleActionJob(ctx, job.ID, at); err != nil {
+	if _, err := s.actions.RescheduleActionJobBeforeDispatch(ctx, job.ID, job.Attempts, at); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return
+		}
 		s.log.Error("reschedule action failed", "job", job.ID, "err", err)
 		return
 	}

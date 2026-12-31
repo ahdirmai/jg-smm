@@ -34,11 +34,24 @@ func TestActionEnqueueStoresPerAccountText(t *testing.T) {
 	texts := newFakeActionText()
 	svc := NewActionService(store, accs, &actionTargets{ups: targetUpsert{id: "tgt-1"}}, fixedClock{}, nil, texts, nil, nil)
 
+	nudges := 0
+	svc.SetQueueChangedHook(func() {
+		nudges++
+		for _, text := range texts.byJob {
+			if text == "halo dunia" {
+				return
+			}
+		}
+		t.Fatal("scheduler was notified before per-account text was stored")
+	})
 	jobs, err := svc.Enqueue(context.Background(), []ActionItem{
 		{AccountID: "acct-1", TargetURL: "https://instagram.com/p/abc", Type: domain.JobTypeActionComment, Text: "halo dunia"},
 	})
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
+	}
+	if nudges != 1 {
+		t.Fatalf("enqueue issued %d nudges, want 1", nudges)
 	}
 	if len(jobs) != 1 {
 		t.Fatalf("want 1 job, got %d", len(jobs))

@@ -54,10 +54,6 @@ type Querier interface {
 	AppendProvisionLog(ctx context.Context, arg AppendProvisionLogParams) error
 	ArchiveOfficialAccount(ctx context.Context, id pgtype.UUID) (OfficialAccount, error)
 	AssignAccount(ctx context.Context, arg AssignAccountParams) (AssignAccountRow, error)
-	// Records which pool worker actually accepted the pushed job. The legacy path
-	// stamps worker_id in ClaimNextActionJob; the stateless path leases a worker
-	// AFTER the claim, so the attribution is written here once the push succeeds.
-	AssignActionJobWorker(ctx context.Context, arg AssignActionJobWorkerParams) error
 	// Mark a refresh in flight. AUTHENTICATING is the same state an operator login
 	// sets, so the dashboard shows the live view while it runs; the worker reports
 	// the outcome over /internal/account-callback either way.
@@ -70,8 +66,8 @@ type Querier interface {
 	// that could still be claimed/completed is cancellable, so a replayed cancel
 	// cannot overwrite a verdict the worker already wrote. A RUNNING job is
 	// cancellable too: the update does not stop the worker mid-action, but it
-	// makes the job terminal, so the callback is a no-op (the guard above) and
-	// the stale-running sweep cannot requeue it.
+	// stops the stale-running sweep from requeuing it. A verified callback
+	// can still record the external action if this attempt was dispatched.
 	CancelActionJob(ctx context.Context, id pgtype.UUID) (ActionJob, error)
 	// "Cancel pending": one statement over the whole queued set, mirroring
 	// SetPendingActionJobsScheduledAt. RUNNING and terminal rows are untouched —
@@ -86,13 +82,8 @@ type Querier interface {
 	// Atomic FIFO claim for one account: PENDING + scheduled_at <= now() ordered by
 	// scheduled_at, bumped to RUNNING. The account index makes this cheap.
 	ClaimNextScrapeJob(ctx context.Context, accountID pgtype.UUID) (ScrapeJob, error)
-	// Terminal transition. The caller has already written the ActionLog row; this
-	// only projects the verdict onto the job so the queue can be listed without
-	// joining the log.
-	//
-	// The status guard is load-bearing: /internal/* is machine ingress, so a
-	// replayed or forged callback must not be able to re-open or re-grade a job
-	// that already reached a terminal state.
+	// Terminal transition for a pre-dispatch failure. Worker callbacks use
+	// RecordActionAttempt to write the log and project their verdict together.
 	CompleteActionJob(ctx context.Context, arg CompleteActionJobParams) (ActionJob, error)
 	CompleteScrapeJob(ctx context.Context, arg CompleteScrapeJobParams) (ScrapeJob, error)
 	CountAccountsByWorker(ctx context.Context, workerID pgtype.UUID) (int64, error)
@@ -380,6 +371,8 @@ type Querier interface {
 	ListUnlocatedAccounts(ctx context.Context, limit int32) ([]ListUnlocatedAccountsRow, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error)
 	ListWorkers(ctx context.Context, arg ListWorkersParams) ([]Worker, error)
+	// Persist the attempt and worker before handing an action to the transport.
+	MarkActionJobDispatched(ctx context.Context, arg MarkActionJobDispatchedParams) (int64, error)
 	// A permalink scrape always fetches the comment bodies, so the post row may be
 	// served from the 6h freshness cache afterwards. Keyword-batch ingests never
 	// call this (their actor returns no comment bodies), so their rows stay
@@ -405,6 +398,10 @@ type Querier interface {
 	// between the list and this write, the row is no longer AUTHENTICATING and the
 	// update is a no-op rather than a stomp over a real outcome.
 	ReclaimStaleLoginAttempt(ctx context.Context, arg ReclaimStaleLoginAttemptParams) error
+	// Serialize against cancel, claim, sweep and other callbacks on the job row.
+	// The attempt log and its queue projection commit together. The log upsert
+	// only accepts the first terminal result and never changes it back to RUNNING.
+	RecordActionAttempt(ctx context.Context, arg RecordActionAttemptParams) (bool, error)
 	// Write back the cookie a successful action left behind. An action rotates the
 	// platform's session token, so the stored one would otherwise go stale while
 	// still looking valid. COALESCE keeps an existing expiry when the new capture
@@ -419,19 +416,13 @@ type Querier interface {
 	// it behind would hide the account for RetryAfter (6h) after every interactive
 	// login, which is the opposite of what releasing means.
 	ReleaseAccountWorkerLease(ctx context.Context, arg ReleaseAccountWorkerLeaseParams) error
-	// Manual operator retry. Deliberately separate from RescheduleActionJob:
-	// that query's PENDING/RUNNING guard is the terminal-state guard that stops a
-	// replayed callback from re-posting a finished action, and it must stay.
-	// A retry is an explicit operator decision, so it may resurrect FAILED and
-	// starts a fresh attempt budget.
+	// Manual operator retry keeps the attempt sequence unique for callbacks.
 	RequeueFailedActionJob(ctx context.Context, arg RequeueFailedActionJobParams) (ActionJob, error)
-	// Backoff/jitter path (P3-11): the attempt failed with a retryable class, so
-	// the job goes back to PENDING at a future scheduled_at for the next tick.
-	// Also serves "run pending now", where the row is already PENDING.
-	//
-	// Same guard as CompleteActionJob: a SUCCESS/FAILED/CANCELLED job is terminal
-	// and must never be pushed back into the queue.
+	// Set a queued job's schedule. The scheduler uses the attempt-guarded
+	// mutations for claims and callbacks.
 	RescheduleActionJob(ctx context.Context, arg RescheduleActionJobParams) (ActionJob, error)
+	// Undo a claim only if the caller knows this attempt was never delivered.
+	RescheduleActionJobBeforeDispatch(ctx context.Context, arg RescheduleActionJobBeforeDispatchParams) (ActionJob, error)
 	// Moves a job back into the queue at a later time. Used by the scheduler's
 	// backoff/jitter path: the job is set PENDING and its scheduled_at pushed out,
 	// so the next eligible tick claims it again.
@@ -455,11 +446,8 @@ type Querier interface {
 	// them were never reached. Terminal and RUNNING rows are untouched; a PENDING
 	// row already at $1 is rewritten to the same value.
 	SetPendingActionJobsScheduledAt(ctx context.Context, scheduledAt pgtype.Timestamptz) (int64, error)
-	// One lost callback (OOM-killed worker, container evicted mid-action) leaves a
-	// job RUNNING forever: ClaimNextActionJob only selects PENDING, and Retry only
-	// accepts FAILED, so the queue shows it stuck in "Verifying" with no way out.
-	// Requeue it; the attempt counter is already bumped, so the existing
-	// max-attempts ceiling in the scheduler bounds how often this can fire.
+	// An unsent claim can be retried for free. If dispatch may have reached
+	// the worker, surface the unknown outcome without re-posting automatically.
 	SweepStaleRunningJobs(ctx context.Context, dollar_1 int32) (int64, error)
 	// P2-05 aggregation: top-100 posts by a metric over a trailing window, via a
 	// continuous-look-alike query on the latest snapshot per post.

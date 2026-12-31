@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -47,6 +48,17 @@ func newP3TestRepo(t *testing.T) *ActionRepo {
 	return NewActionRepo(sqlcgen.New(pool))
 }
 
+// p3SeedAccount prepares an authenticated account eligible for action claims.
+func p3SeedAccount(t *testing.T, pool *pgxpool.Pool, username string) string {
+	t.Helper()
+	id := p2SeedAccount(t, pool, username)
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE account SET auth_status = 'AUTHENTICATED', status = 'ACTIVE' WHERE id = $1`, id); err != nil {
+		t.Fatalf("authenticate seed account: %v", err)
+	}
+	return id
+}
+
 // p3SeedWorker inserts a worker row the action_job.worker_id FK can reference,
 // and returns its id. A job is stamped with the claiming worker at claim time,
 // so the FK needs a real row.
@@ -90,7 +102,7 @@ func TestActionJobRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-rt-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-rt-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-rt-"+p2Suffix(t))
 
 	job, err := repo.CreateActionJob(ctx, domain.ActionJob{
@@ -147,7 +159,7 @@ func TestActionJobFIFOClaim(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-fifo-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-fifo-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-fifo-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-fifo-"+p2Suffix(t))
 
@@ -218,7 +230,7 @@ func TestActionJobReschedule(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-resched-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-resched-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-resched-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-resched-"+p2Suffix(t))
 
@@ -276,7 +288,7 @@ func TestRequeueFailedActionJobKeepsTheAttemptHistory(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-requeue-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-requeue-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-requeue-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-requeue-"+p2Suffix(t))
 
@@ -332,7 +344,7 @@ func TestActionJobTerminalStatesAreImmutable(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-term-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-term-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-term-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-term-"+p2Suffix(t))
 
@@ -405,7 +417,7 @@ func TestActionJobSweepRequeuesStrandedRunning(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-sweep-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-sweep-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-sweep-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-sweep-"+p2Suffix(t))
 
@@ -457,8 +469,8 @@ func TestActionJobListFilters(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountA := p2SeedAccount(t, pool, "act-lst-a-"+p2Suffix(t))
-	accountB := p2SeedAccount(t, pool, "act-lst-b-"+p2Suffix(t))
+	accountA := p3SeedAccount(t, pool, "act-lst-a-"+p2Suffix(t))
+	accountB := p3SeedAccount(t, pool, "act-lst-b-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-lst-"+p2Suffix(t))
 
 	pending, err := repo.CreateActionJob(ctx, domain.ActionJob{
@@ -517,7 +529,7 @@ func TestActionLogUpsertIdempotent(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-log-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-log-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-log-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-log-"+p2Suffix(t))
 
@@ -614,7 +626,7 @@ func TestActionLogRetryNewAttempt(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-retry-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-retry-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-retry-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-retry-"+p2Suffix(t))
 
@@ -690,7 +702,7 @@ func TestActionLogConstraints(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-con-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-con-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-con-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-con-"+p2Suffix(t))
 
@@ -765,7 +777,7 @@ func TestActionLogsByErrorClass(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-cls-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-cls-"+p2Suffix(t))
 	targetID := p3SeedTarget(t, pool, "tgt-cls-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-cls-"+p2Suffix(t))
 
@@ -808,5 +820,216 @@ func TestActionLogsByErrorClass(t *testing.T) {
 	}
 	if len(rl) != 1 || rl[0].ErrorClass != string(domain.ErrorClassRateLimit) {
 		t.Fatalf("rate-limit class must return the one failure, got %d", len(rl))
+	}
+}
+
+func TestRecordActionAttemptCancellation(t *testing.T) {
+	repo := newP3TestRepo(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	accountID := p3SeedAccount(t, pool, "act-cancel-"+p2Suffix(t))
+	targetID := p3SeedTarget(t, pool, "tgt-cancel-"+p2Suffix(t))
+	workerID := p3SeedWorker(t, pool, "wrk-cancel-"+p2Suffix(t))
+
+	for _, tc := range []struct {
+		name, reason string
+		dispatched   bool
+		status       domain.AttemptStatus
+		projected    domain.JobStatus
+		want         domain.JobStatus
+	}{
+		{"verified", "", true, domain.AttemptSuccess, domain.JobStatusSuccess, domain.JobStatusSuccess},
+		{"failed", "timeout", true, domain.AttemptFailed, domain.JobStatusPending, domain.JobStatusCancelled},
+		{"never sent", "", false, domain.AttemptSuccess, domain.JobStatusSuccess, domain.JobStatusCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queued, err := repo.CreateActionJob(ctx, domain.ActionJob{
+				Type: domain.JobTypeActionComment, TargetID: targetID, AccountID: accountID,
+				ScheduledAt: time.Now().Add(-time.Minute),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := repo.ClaimNextActionJob(ctx, accountID, workerID)
+			if err != nil || job.ID != queued.ID {
+				t.Fatalf("claim: %+v %v", job, err)
+			}
+			if tc.dispatched {
+				if err := repo.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := repo.CancelActionJob(ctx, job.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.dispatched {
+				if err := repo.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); !errors.Is(err, domain.ErrNotFound) {
+					t.Fatalf("mark after cancel: %v", err)
+				}
+				if _, err := repo.RescheduleActionJobBeforeDispatch(ctx, job.ID, job.Attempts, time.Now()); !errors.Is(err, domain.ErrNotFound) {
+					t.Fatalf("reschedule after cancel: %v", err)
+				}
+			}
+			log := domain.ActionLog{
+				ActionJobID: job.ID, Attempt: job.Attempts, Status: tc.status,
+				Verified: tc.status == domain.AttemptSuccess,
+			}
+			retryAt := time.Now().Add(time.Minute)
+			err = repo.RecordActionAttempt(ctx, log, tc.projected, &retryAt, &tc.reason)
+			if (tc.dispatched && err != nil) || (!tc.dispatched && !errors.Is(err, domain.ErrNotFound)) {
+				t.Fatalf("record: %v", err)
+			}
+			job, err = repo.GetActionJob(ctx, job.ID)
+			if err != nil || job.Status != tc.want {
+				t.Fatalf("job = %+v, %v; want %s", job, err, tc.want)
+			}
+			for _, status := range []domain.AttemptStatus{domain.AttemptRunning, tc.status} {
+				log.Status = status
+				if err := repo.RecordActionAttempt(ctx, log, tc.projected, &retryAt, &tc.reason); !errors.Is(err, domain.ErrNotFound) {
+					t.Fatalf("replayed attempt returned %v", err)
+				}
+			}
+			if tc.dispatched {
+				stored, err := repo.GetActionLog(ctx, job.ID, log.Attempt)
+				if err != nil || stored.Status != tc.status || stored.Verified != log.Verified {
+					t.Fatalf("stored log was overwritten: %+v, %v", stored, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRecordActionAttemptRejectsOldOperatorRetry(t *testing.T) {
+	repo := newP3TestRepo(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	accountID := p3SeedAccount(t, pool, "act-replay-"+p2Suffix(t))
+	targetID := p3SeedTarget(t, pool, "tgt-replay-"+p2Suffix(t))
+	workerID := p3SeedWorker(t, pool, "wrk-replay-"+p2Suffix(t))
+	now := time.Now().Add(-time.Minute)
+	queued, err := repo.CreateActionJob(ctx, domain.ActionJob{
+		Type: domain.JobTypeActionComment, TargetID: targetID, AccountID: accountID, ScheduledAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func() domain.ActionJob {
+		t.Helper()
+		job, err := repo.ClaimNextActionJob(ctx, accountID, workerID)
+		if err != nil || job.ID != queued.ID {
+			t.Fatalf("claim: %+v %v", job, err)
+		}
+		if err := repo.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	first := claim()
+	failed := domain.ActionLog{ActionJobID: first.ID, Attempt: first.Attempts, Status: domain.AttemptFailed}
+	if err := repo.RecordActionAttempt(ctx, failed, domain.JobStatusFailed, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.RequeueFailedActionJob(ctx, first.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	second := claim()
+	if second.Attempts != first.Attempts+1 {
+		t.Fatalf("attempt sequence after retry: %d, %d", first.Attempts, second.Attempts)
+	}
+	failed.Status, failed.Verified = domain.AttemptSuccess, true
+	if err := repo.RecordActionAttempt(ctx, failed, domain.JobStatusSuccess, nil, nil); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("stale success returned %v", err)
+	}
+	found, err := repo.GetActionJob(ctx, queued.ID)
+	if err != nil || found.Status != domain.JobStatusRunning || found.Attempts != second.Attempts {
+		t.Fatalf("new attempt was overwritten: %+v, %v", found, err)
+	}
+}
+
+func TestActionJobSweepDoesNotReplayDispatchedAction(t *testing.T) {
+	repo := newP3TestRepo(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	accountID := p3SeedAccount(t, pool, "act-unknown-"+p2Suffix(t))
+	targetID := p3SeedTarget(t, pool, "tgt-unknown-"+p2Suffix(t))
+	workerID := p3SeedWorker(t, pool, "wrk-unknown-"+p2Suffix(t))
+	if _, err := repo.CreateActionJob(ctx, domain.ActionJob{
+		Type: domain.JobTypeActionComment, TargetID: targetID, AccountID: accountID,
+		ScheduledAt: time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := repo.ClaimNextActionJob(ctx, accountID, workerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE action_job SET dispatched_at = now() - interval '20 minutes' WHERE id = $1`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := repo.SweepStaleRunningJobs(ctx, 15*time.Minute); err != nil || n != 1 {
+		t.Fatalf("sweep returned %d, %v", n, err)
+	}
+	got, err := repo.GetActionJob(ctx, job.ID)
+	if err != nil || got.Status != domain.JobStatusFailed || got.Attempts != 1 || got.Error == "" {
+		t.Fatalf("expired dispatch: %+v, %v", got, err)
+	}
+}
+
+func TestRecordActionAttemptSerializesSuccessAndCancel(t *testing.T) {
+	repo := newP3TestRepo(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	accountID := p3SeedAccount(t, pool, "act-race-"+p2Suffix(t))
+	targetID := p3SeedTarget(t, pool, "tgt-race-"+p2Suffix(t))
+	workerID := p3SeedWorker(t, pool, "wrk-race-"+p2Suffix(t))
+	if _, err := repo.CreateActionJob(ctx, domain.ActionJob{
+		Type: domain.JobTypeActionComment, TargetID: targetID, AccountID: accountID,
+		ScheduledAt: time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := repo.ClaimNextActionJob(ctx, accountID, workerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkActionJobDispatched(ctx, job.ID, job.Attempts, workerID); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	cancelResult, callbackResult := make(chan error, 1), make(chan error, 2)
+	go func() {
+		<-start
+		_, err := repo.CancelActionJob(ctx, job.ID)
+		cancelResult <- err
+	}()
+	for range 2 {
+		go func() {
+			<-start
+			callbackResult <- repo.RecordActionAttempt(ctx, domain.ActionLog{
+				ActionJobID: job.ID, Attempt: job.Attempts, Status: domain.AttemptSuccess, Verified: true,
+			}, domain.JobStatusSuccess, nil, nil)
+		}()
+	}
+	close(start)
+	if err := <-cancelResult; err != nil && !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cancel: %v", err)
+	}
+	accepted := 0
+	for range 2 {
+		if err := <-callbackResult; err == nil {
+			accepted++
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("record: %v", err)
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("accepted %d duplicate callbacks, want exactly 1", accepted)
+	}
+	got, err := repo.GetActionJob(ctx, job.ID)
+	if err != nil || got.Status != domain.JobStatusSuccess {
+		t.Fatalf("verified success lost racing cancel: %+v, %v", got, err)
 	}
 }

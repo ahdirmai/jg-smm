@@ -117,17 +117,34 @@ func (r *ActionRepo) SetActionJobTemplate(ctx context.Context, id, templateID st
 	return nil
 }
 
-// RequeueFailedActionJob implements the operator retry. The terminal guard in
-// RescheduleActionJob stays intact; this query is the one explicit exception,
-// scoped to a FAILED row and resetting the attempt budget.
-func (r *ActionRepo) AssignActionJobWorker(ctx context.Context, id, workerID string) error {
-	if err := r.q.AssignActionJobWorker(ctx, sqlcgen.AssignActionJobWorkerParams{
+func (r *ActionRepo) MarkActionJobDispatched(ctx context.Context, id string, attempt int, workerID string) error {
+	n, err := r.q.MarkActionJobDispatched(ctx, sqlcgen.MarkActionJobDispatchedParams{
 		ID:       uuidValue(id),
+		Attempt:  int32(attempt),
 		WorkerID: uuidValue(workerID),
-	}); err != nil {
-		return fmt.Errorf("repository.action.AssignActionJobWorker: %w", err)
+	})
+	if err != nil {
+		return fmt.Errorf("repository.action.MarkActionJobDispatched: %w", err)
+	}
+	if n == 0 {
+		return domain.ErrNotFound
 	}
 	return nil
+}
+
+func (r *ActionRepo) RescheduleActionJobBeforeDispatch(ctx context.Context, id string, attempt int, scheduledAt time.Time) (domain.ActionJob, error) {
+	row, err := r.q.RescheduleActionJobBeforeDispatch(ctx, sqlcgen.RescheduleActionJobBeforeDispatchParams{
+		ID:          uuidValue(id),
+		Attempt:     int32(attempt),
+		ScheduledAt: tsPtr(&scheduledAt),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ActionJob{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.ActionJob{}, fmt.Errorf("repository.action.RescheduleActionJobBeforeDispatch: %w", err)
+	}
+	return actionJobDomain(row), nil
 }
 
 func (r *ActionRepo) RequeueFailedActionJob(ctx context.Context, id string, scheduledAt time.Time) (domain.ActionJob, error) {
@@ -195,7 +212,7 @@ func (r *ActionRepo) CancelPendingActionJobs(ctx context.Context) (int64, error)
 	return n, nil
 }
 
-// SweepStaleRunningJobs requeues jobs whose worker never reported back.
+// SweepStaleRunningJobs resolves dispatches whose worker never reported back.
 func (r *ActionRepo) SweepStaleRunningJobs(ctx context.Context, staleAfter time.Duration) (int64, error) {
 	mins := int(staleAfter / time.Minute)
 	if mins < 1 {
@@ -303,6 +320,32 @@ func (r *ActionRepo) UpsertActionLog(ctx context.Context, l domain.ActionLog) (d
 		return domain.ActionLog{}, fmt.Errorf("repository.action.UpsertActionLog: %w", err)
 	}
 	return actionLogDomain(row), nil
+}
+
+func (r *ActionRepo) RecordActionAttempt(ctx context.Context, l domain.ActionLog, status domain.JobStatus, retryAt *time.Time, jobError *string) error {
+	recorded, err := r.q.RecordActionAttempt(ctx, sqlcgen.RecordActionAttemptParams{
+		JobID:           uuidValue(l.ActionJobID),
+		Attempt:         int32(l.Attempt),
+		AttemptStatus:   attemptStatusEnum(l.Status),
+		Verified:        l.Verified,
+		WorkerID:        uuidValue(l.WorkerID),
+		TemplateID:      uuidValue(l.TemplateID),
+		RenderedText:    l.RenderedText,
+		ResponseExcerpt: textOrNull(l.ResponseExcerpt),
+		ErrorClass:      textOrNull(l.ErrorClass),
+		ScreenshotUrl:   textOrNull(l.ScreenshotURL),
+		DurationMs:      int32(l.DurationMs),
+		JobStatus:       jobStatusEnum(status),
+		RetryAt:         tsPtr(retryAt),
+		JobError:        jobError,
+	})
+	if err != nil {
+		return fmt.Errorf("repository.action.RecordActionAttempt: %w", err)
+	}
+	if !recorded {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 // GetActionLog returns one attempt of one job.

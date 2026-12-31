@@ -35,22 +35,35 @@ var _ port.CooldownGate = (*CooldownGate)(nil)
 // Acquire claims the cooldown slot. The target key is hashed (not the account:
 // the account id is already a safe identifier) so an arbitrary-length target
 // URL cannot overflow the key and two different targets never share a slot.
-func (g *CooldownGate) Acquire(ctx context.Context, accountID, targetKey string, window time.Duration) (bool, error) {
-	if accountID == "" || targetKey == "" {
+func (g *CooldownGate) Acquire(ctx context.Context, accountID, targetKey, owner string, window time.Duration) (bool, error) {
+	if accountID == "" || targetKey == "" || owner == "" {
 		// An empty account or target has no meaningful cooldown to enforce;
 		// refusing here keeps a malformed enqueue from silently poisoning the
 		// keyspace with a wildcard-like key.
-		return false, fmt.Errorf("cooldown: account and target are required")
+		return false, fmt.Errorf("cooldown: account, target and owner are required")
 	}
 	if window <= 0 {
 		return false, fmt.Errorf("cooldown: window must be positive, got %s", window)
 	}
 	key := g.key(accountID, targetKey)
-	ok, err := g.client.SetNX(ctx, key, "1", window).Result()
+	ok, err := g.client.SetNX(ctx, key, owner, window).Result()
 	if err != nil {
 		return false, fmt.Errorf("cooldown.SetNX %s: %w", key, err)
 	}
 	return ok, nil
+}
+
+// Release removes the gate only if this attempt still owns it.
+func (g *CooldownGate) Release(ctx context.Context, accountID, targetKey, owner string) error {
+	const script = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0`
+	if err := g.client.Eval(ctx, script, []string{g.key(accountID, targetKey)}, owner).Err(); err != nil {
+		return fmt.Errorf("cooldown release: %w", err)
+	}
+	return nil
 }
 
 // key is stable per (prefix, kind, account, target). The kind separates a

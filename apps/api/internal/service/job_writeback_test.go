@@ -92,7 +92,7 @@ func TestRecordAttemptReleasesLeasesOnlyWhenTerminal(t *testing.T) {
 	jobs := NewJobService(workers, accounts, nil, actions, fixedClock{t: time.Now()}, nil, nil, nil).
 		WithPool(PoolJobDeps{
 			Mode:      "stateless",
-			OnJobDone: func(jobID string) { released = append(released, jobID) },
+			OnJobDone: func(jobID string, attempt int, _ bool) { released = append(released, attemptKey(jobID, attempt)) },
 		})
 
 	if err := jobs.RecordAttempt(context.Background(), AttemptRecord{
@@ -109,7 +109,7 @@ func TestRecordAttemptReleasesLeasesOnlyWhenTerminal(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("terminal report: %v", err)
 	}
-	if len(released) != 1 || released[0] != "job-1" {
+	if len(released) != 1 || released[0] != "job-1:2" {
 		t.Fatalf("a terminal report must release the lease, got %v", released)
 	}
 }

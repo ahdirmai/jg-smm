@@ -37,7 +37,7 @@ const (
 const newlineChars = "\n\r"
 
 // StaleRunningAfter is how long a job may sit in RUNNING before the scheduler
-// requeues it. A healthy action finishes in seconds; 15 minutes clears any
+// resolves it. A healthy action finishes in seconds; 15 minutes clears any
 // real slow render while still bounding the damage from a dead worker.
 const StaleRunningAfter = 15 * time.Minute
 
@@ -48,11 +48,12 @@ const StaleRunningAfter = 15 * time.Minute
 // scheduler and the template engine, not here (ADR 0011: policy in the API,
 // but enqueue is intent, not policy).
 type ActionService struct {
-	actions  port.ActionStore
-	accounts narrowAccount
-	scrapes  narrowTargetWriter
-	clock    port.Clock
-	log      *slog.Logger
+	actions        port.ActionStore
+	accounts       narrowAccount
+	scrapes        narrowTargetWriter
+	clock          port.Clock
+	log            *slog.Logger
+	onQueueChanged func()
 	// texts holds an operator-supplied per-account comment body until the
 	// scheduler composes the job. Optional: nil means the region-select flow's
 	// custom comment is unavailable and every comment falls back to the template
@@ -150,6 +151,17 @@ func NewActionService(
 		clock = systemClock{}
 	}
 	return &ActionService{actions: actions, accounts: accounts, scrapes: scrapes, clock: clock, log: logger, texts: texts, batches: batches, stream: stream}
+}
+
+// SetQueueChangedHook wakes the scheduler when work becomes due.
+func (s *ActionService) SetQueueChangedHook(fn func()) {
+	s.onQueueChanged = fn
+}
+
+func (s *ActionService) nudgeQueue() {
+	if s.onQueueChanged != nil {
+		s.onQueueChanged()
+	}
 }
 
 // Enqueue turns a batch of intents into PENDING jobs. Every item is validated
@@ -330,6 +342,7 @@ func (s *ActionService) Enqueue(ctx context.Context, items []ActionItem) ([]doma
 		}
 	}
 	s.log.Info("actions enqueued", "batch", batchID, "count", len(created))
+	s.nudgeQueue()
 	s.publishEnqueued(ctx, created)
 	return created, nil
 }
@@ -457,6 +470,7 @@ func (s *ActionService) Retry(ctx context.Context, jobID string) (domain.ActionJ
 	if err != nil {
 		return domain.ActionJob{}, err
 	}
+	defer s.nudgeQueue()
 	if templateID != nil {
 		if err := s.actions.SetActionJobTemplate(ctx, jobID, *templateID); err != nil {
 			// The log row still carries the id, so dedupe is intact; this is
@@ -493,6 +507,9 @@ func (s *ActionService) RunPendingNow(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("run pending now: %w", err)
 	}
+	if moved > 0 {
+		s.nudgeQueue()
+	}
 	return int(moved), nil
 }
 
@@ -500,10 +517,9 @@ func (s *ActionService) RunPendingNow(ctx context.Context) (int, error) {
 // already terminal is rejected rather than reported as a successful cancel, so
 // the operator learns the verdict was not theirs to overwrite.
 //
-// Cancelling a RUNNING job does not stop the worker mid-action: Playwright may
-// already have posted. What it does guarantee is that the late callback is a
-// no-op (CompleteActionJob's status guard) and the stale-running sweep cannot
-// requeue the job, so the cancel can never cause a second delivery.
+// A worker already in the browser may finish its action. The same dispatched
+// attempt can still record a verified success, while cancellation prevents
+// another dispatch.
 func (s *ActionService) Cancel(ctx context.Context, jobID string) (domain.ActionJob, error) {
 	job, err := s.actions.GetActionJob(ctx, jobID)
 	if err != nil {

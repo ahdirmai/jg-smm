@@ -95,9 +95,13 @@ func AffinityIndex(accountID string, n int) int {
 }
 
 // slotValue records what holds a worker, so a release can verify ownership and
-// a log can say why a slot is busy. "<kind>:<accountID>".
-func slotValue(kind port.SlotKind, accountID string) string {
-	return string(kind) + ":" + accountID
+// a log can say why a slot is busy. "<kind>:[<token>:]<accountID>".
+func slotValue(kind port.SlotKind, accountID string, token ...string) string {
+	prefix := string(kind) + ":"
+	if len(token) > 0 {
+		prefix += token[0] + ":"
+	}
+	return prefix + accountID
 }
 
 // AcquireWorkerSlot reserves a free worker, preferring the account's affinity
@@ -106,7 +110,7 @@ func slotValue(kind port.SlotKind, accountID string) string {
 // A worker already holding a slot of either kind is unavailable: one display,
 // one browser. A proxyless account (pinned, no fallback) returns
 // domain.ErrUnavailable instead of moving to a different egress IP.
-func (s *Slots) AcquireWorkerSlot(ctx context.Context, accountID string, candidates []domain.Worker, kind port.SlotKind, allowFallback bool, ttl time.Duration) (domain.Worker, error) {
+func (s *Slots) AcquireWorkerSlot(ctx context.Context, accountID string, candidates []domain.Worker, kind port.SlotKind, allowFallback bool, ttl time.Duration, token ...string) (domain.Worker, error) {
 	if len(candidates) == 0 {
 		return domain.Worker{}, domain.ErrUnavailable
 	}
@@ -125,9 +129,10 @@ func (s *Slots) AcquireWorkerSlot(ctx context.Context, accountID string, candida
 		start = AffinityIndex(accountID, len(candidates))
 		tries = 1
 	}
+	value := slotValue(kind, accountID, token...)
 	for i := range tries {
 		w := candidates[(start+i)%len(candidates)]
-		ok, err := s.client.SetNX(ctx, slotKey(w.ID), slotValue(kind, accountID), ttl).Result()
+		ok, err := s.client.SetNX(ctx, slotKey(w.ID), value, ttl).Result()
 		if err != nil {
 			return domain.Worker{}, fmt.Errorf("poolmgr: acquire worker slot: %w", err)
 		}
@@ -138,17 +143,22 @@ func (s *Slots) AcquireWorkerSlot(ctx context.Context, accountID string, candida
 	return domain.Worker{}, domain.ErrUnavailable
 }
 
-// ReleaseWorkerSlot frees the worker if this account still holds it.
-func (s *Slots) ReleaseWorkerSlot(ctx context.Context, workerID, accountID string) error {
-	// The value is "<kind>:<accountID>" and the kind is not known here, so the
-	// script matches on the suffix rather than reconstructing the string.
+// ReleaseWorkerSlot compares the specific lease before deleting it. An action
+// lease that expired may already have been replaced, even by the same account.
+func (s *Slots) ReleaseWorkerSlot(ctx context.Context, workerID, accountID string, token ...string) error {
+	auth := slotValue(port.SlotAuthLease, accountID)
+	action := slotValue(port.SlotAction, accountID, token...)
+	if len(token) > 0 {
+		// An action owner cannot release an interactive lease.
+		auth = action
+	}
 	const script = `
 local v = redis.call("GET", KEYS[1])
-if v and string.sub(v, -string.len(ARGV[1]) - 1) == ":" .. ARGV[1] then
+if v == ARGV[1] or v == ARGV[2] then
 	return redis.call("DEL", KEYS[1])
 end
 return 0`
-	if err := s.client.Eval(ctx, script, []string{slotKey(workerID)}, accountID).Err(); err != nil {
+	if err := s.client.Eval(ctx, script, []string{slotKey(workerID)}, auth, action).Err(); err != nil {
 		return fmt.Errorf("poolmgr: release worker slot: %w", err)
 	}
 	return nil
@@ -204,7 +214,7 @@ func (s *Slots) ReleaseAccountSlots(ctx context.Context, accountID string) (int,
 		if err != nil {
 			continue
 		}
-		// Values are "<kind>:<accountID>".
+		// Values are "<kind>:[<token>:]<accountID>".
 		if strings.HasSuffix(val, ":"+accountID) {
 			n, err := s.client.Del(ctx, k).Result()
 			if err != nil {

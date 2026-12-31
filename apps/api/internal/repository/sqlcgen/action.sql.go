@@ -11,41 +11,23 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const assignActionJobWorker = `-- name: AssignActionJobWorker :exec
-UPDATE action_job
-SET worker_id = $2
-WHERE id = $1
-`
-
-type AssignActionJobWorkerParams struct {
-	ID       pgtype.UUID `json:"id"`
-	WorkerID pgtype.UUID `json:"worker_id"`
-}
-
-// Records which pool worker actually accepted the pushed job. The legacy path
-// stamps worker_id in ClaimNextActionJob; the stateless path leases a worker
-// AFTER the claim, so the attribution is written here once the push succeeds.
-func (q *Queries) AssignActionJobWorker(ctx context.Context, arg AssignActionJobWorkerParams) error {
-	_, err := q.db.Exec(ctx, assignActionJobWorker, arg.ID, arg.WorkerID)
-	return err
-}
-
 const cancelActionJob = `-- name: CancelActionJob :one
 UPDATE action_job
 SET status      = 'CANCELLED',
     finished_at = now(),
-    error       = 'Cancelled by operator'
+    error       = 'Cancelled by operator',
+    dispatched_at = CASE WHEN status = 'RUNNING' THEN dispatched_at ELSE NULL END
 WHERE id = $1
   AND status IN ('PENDING', 'RUNNING')
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 // Operator cancel (dashboard). Same guard as CompleteActionJob: only a job
 // that could still be claimed/completed is cancellable, so a replayed cancel
 // cannot overwrite a verdict the worker already wrote. A RUNNING job is
 // cancellable too: the update does not stop the worker mid-action, but it
-// makes the job terminal, so the callback is a no-op (the guard above) and
-// the stale-running sweep cannot requeue it.
+// stops the stale-running sweep from requeuing it. A verified callback
+// can still record the external action if this attempt was dispatched.
 func (q *Queries) CancelActionJob(ctx context.Context, id pgtype.UUID) (ActionJob, error) {
 	row := q.db.QueryRow(ctx, cancelActionJob, id)
 	var i ActionJob
@@ -63,6 +45,7 @@ func (q *Queries) CancelActionJob(ctx context.Context, id pgtype.UUID) (ActionJo
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -91,6 +74,7 @@ const claimNextActionJob = `-- name: ClaimNextActionJob :one
 UPDATE action_job
 SET status     = 'RUNNING',
     started_at = now(),
+    dispatched_at = NULL,
     attempts   = attempts + 1,
     worker_id  = $2
 WHERE id = (
@@ -109,7 +93,7 @@ WHERE id = (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 type ClaimNextActionJobParams struct {
@@ -138,6 +122,7 @@ func (q *Queries) ClaimNextActionJob(ctx context.Context, arg ClaimNextActionJob
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -149,7 +134,7 @@ SET status      = $2,
     error       = $3
 WHERE id = $1
   AND status IN ('PENDING', 'RUNNING')
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 type CompleteActionJobParams struct {
@@ -158,13 +143,8 @@ type CompleteActionJobParams struct {
 	Error  *string     `json:"error"`
 }
 
-// Terminal transition. The caller has already written the ActionLog row; this
-// only projects the verdict onto the job so the queue can be listed without
-// joining the log.
-//
-// The status guard is load-bearing: /internal/* is machine ingress, so a
-// replayed or forged callback must not be able to re-open or re-grade a job
-// that already reached a terminal state.
+// Terminal transition for a pre-dispatch failure. Worker callbacks use
+// RecordActionAttempt to write the log and project their verdict together.
 func (q *Queries) CompleteActionJob(ctx context.Context, arg CompleteActionJobParams) (ActionJob, error) {
 	row := q.db.QueryRow(ctx, completeActionJob, arg.ID, arg.Status, arg.Error)
 	var i ActionJob
@@ -182,6 +162,7 @@ func (q *Queries) CompleteActionJob(ctx context.Context, arg CompleteActionJobPa
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -190,7 +171,7 @@ const createActionJob = `-- name: CreateActionJob :one
 
 INSERT INTO action_job (type, target_id, account_id, worker_id, template_id, status, scheduled_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 type CreateActionJobParams struct {
@@ -234,12 +215,13 @@ func (q *Queries) CreateActionJob(ctx context.Context, arg CreateActionJobParams
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
 
 const getActionJobByID = `-- name: GetActionJobByID :one
-SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 FROM action_job
 WHERE id = $1
 `
@@ -261,6 +243,7 @@ func (q *Queries) GetActionJobByID(ctx context.Context, id pgtype.UUID) (ActionJ
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -344,7 +327,7 @@ func (q *Queries) LatestActionLogsByJobs(ctx context.Context, dollar_1 []pgtype.
 }
 
 const listActionJobs = `-- name: ListActionJobs :many
-SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 FROM action_job
 ORDER BY created_at DESC, id DESC
 LIMIT $1 OFFSET $2
@@ -378,6 +361,7 @@ func (q *Queries) ListActionJobs(ctx context.Context, arg ListActionJobsParams) 
 			&i.Error,
 			&i.CreatedAt,
 			&i.TemplateID,
+			&i.DispatchedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -390,7 +374,7 @@ func (q *Queries) ListActionJobs(ctx context.Context, arg ListActionJobsParams) 
 }
 
 const listActionJobsByAccount = `-- name: ListActionJobsByAccount :many
-SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 FROM action_job
 WHERE account_id = $1
 ORDER BY scheduled_at DESC
@@ -426,6 +410,7 @@ func (q *Queries) ListActionJobsByAccount(ctx context.Context, arg ListActionJob
 			&i.Error,
 			&i.CreatedAt,
 			&i.TemplateID,
+			&i.DispatchedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -438,7 +423,7 @@ func (q *Queries) ListActionJobsByAccount(ctx context.Context, arg ListActionJob
 }
 
 const listActionJobsByStatus = `-- name: ListActionJobsByStatus :many
-SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+SELECT id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 FROM action_job
 WHERE status = $1
 ORDER BY scheduled_at
@@ -474,6 +459,7 @@ func (q *Queries) ListActionJobsByStatus(ctx context.Context, arg ListActionJobs
 			&i.Error,
 			&i.CreatedAt,
 			&i.TemplateID,
+			&i.DispatchedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -612,17 +598,131 @@ func (q *Queries) ListCommentedAccountIDsByTargetURL(ctx context.Context, target
 	return items, nil
 }
 
+const markActionJobDispatched = `-- name: MarkActionJobDispatched :execrows
+UPDATE action_job
+SET worker_id = $1,
+    dispatched_at = now()
+WHERE id = $2
+  AND attempts = $3
+  AND status = 'RUNNING'
+  AND dispatched_at IS NULL
+`
+
+type MarkActionJobDispatchedParams struct {
+	WorkerID pgtype.UUID `json:"worker_id"`
+	ID       pgtype.UUID `json:"id"`
+	Attempt  int32       `json:"attempt"`
+}
+
+// Persist the attempt and worker before handing an action to the transport.
+func (q *Queries) MarkActionJobDispatched(ctx context.Context, arg MarkActionJobDispatchedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markActionJobDispatched, arg.WorkerID, arg.ID, arg.Attempt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordActionAttempt = `-- name: RecordActionAttempt :one
+WITH candidate AS (
+    SELECT j.id, j.status, j.worker_id
+    FROM action_job j
+    WHERE j.id = $1
+      AND j.attempts = $2
+      AND j.dispatched_at IS NOT NULL
+      AND (j.status = 'RUNNING'
+           OR (j.status = 'CANCELLED' AND $3::attempt_status <> 'RUNNING'))
+    FOR UPDATE
+), recorded AS (
+    INSERT INTO action_log (
+        action_job_id, attempt, status, verified, worker_id, template_id,
+        rendered_text, response_excerpt, error_class, screenshot_url, duration_ms
+    )
+    SELECT candidate.id, $2, $3, $4,
+           COALESCE($5::uuid, candidate.worker_id), $6::uuid,
+           $7::text, $8::text,
+           $9::text, $10::text, $11::int
+    FROM candidate
+    ON CONFLICT (action_job_id, attempt) DO UPDATE
+    SET status           = EXCLUDED.status,
+        verified         = EXCLUDED.verified,
+        worker_id        = COALESCE(EXCLUDED.worker_id, action_log.worker_id),
+        template_id      = COALESCE(EXCLUDED.template_id, action_log.template_id),
+        rendered_text    = COALESCE(NULLIF(EXCLUDED.rendered_text, ''), action_log.rendered_text),
+        response_excerpt = COALESCE(EXCLUDED.response_excerpt, action_log.response_excerpt),
+        error_class      = EXCLUDED.error_class,
+        screenshot_url   = COALESCE(EXCLUDED.screenshot_url, action_log.screenshot_url),
+        duration_ms      = EXCLUDED.duration_ms,
+        ts               = now()
+    WHERE action_log.status = 'RUNNING' AND EXCLUDED.status <> 'RUNNING'
+    RETURNING action_log.id, action_log.action_job_id, action_log.attempt, action_log.status, action_log.verified, action_log.worker_id, action_log.rendered_text, action_log.response_excerpt, action_log.error_class, action_log.screenshot_url, action_log.duration_ms, action_log.ts, action_log.template_id
+), projected AS (
+    UPDATE action_job j
+    SET status = $12::job_status,
+        scheduled_at = COALESCE($13::timestamptz, j.scheduled_at),
+        finished_at = CASE WHEN $12::job_status = 'PENDING' THEN NULL ELSE now() END,
+        error = $14::text
+    FROM candidate, recorded
+    WHERE j.id = candidate.id AND recorded.status <> 'RUNNING'
+      AND (candidate.status = 'RUNNING' OR (recorded.status = 'SUCCESS' AND recorded.verified))
+)
+SELECT EXISTS (SELECT 1 FROM recorded)
+`
+
+type RecordActionAttemptParams struct {
+	JobID           pgtype.UUID        `json:"job_id"`
+	Attempt         int32              `json:"attempt"`
+	AttemptStatus   AttemptStatus      `json:"attempt_status"`
+	Verified        bool               `json:"verified"`
+	WorkerID        pgtype.UUID        `json:"worker_id"`
+	TemplateID      pgtype.UUID        `json:"template_id"`
+	RenderedText    string             `json:"rendered_text"`
+	ResponseExcerpt *string            `json:"response_excerpt"`
+	ErrorClass      *string            `json:"error_class"`
+	ScreenshotUrl   *string            `json:"screenshot_url"`
+	DurationMs      int32              `json:"duration_ms"`
+	JobStatus       JobStatus          `json:"job_status"`
+	RetryAt         pgtype.Timestamptz `json:"retry_at"`
+	JobError        *string            `json:"job_error"`
+}
+
+// Serialize against cancel, claim, sweep and other callbacks on the job row.
+// The attempt log and its queue projection commit together. The log upsert
+// only accepts the first terminal result and never changes it back to RUNNING.
+func (q *Queries) RecordActionAttempt(ctx context.Context, arg RecordActionAttemptParams) (bool, error) {
+	row := q.db.QueryRow(ctx, recordActionAttempt,
+		arg.JobID,
+		arg.Attempt,
+		arg.AttemptStatus,
+		arg.Verified,
+		arg.WorkerID,
+		arg.TemplateID,
+		arg.RenderedText,
+		arg.ResponseExcerpt,
+		arg.ErrorClass,
+		arg.ScreenshotUrl,
+		arg.DurationMs,
+		arg.JobStatus,
+		arg.RetryAt,
+		arg.JobError,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const requeueFailedActionJob = `-- name: RequeueFailedActionJob :one
 UPDATE action_job
 SET status       = 'PENDING',
     scheduled_at = $2,
     started_at   = NULL,
+    dispatched_at = NULL,
     finished_at  = NULL,
     worker_id    = NULL,
     error        = NULL
 WHERE id = $1
   AND status = 'FAILED'
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 type RequeueFailedActionJobParams struct {
@@ -630,11 +730,7 @@ type RequeueFailedActionJobParams struct {
 	ScheduledAt pgtype.Timestamptz `json:"scheduled_at"`
 }
 
-// Manual operator retry. Deliberately separate from RescheduleActionJob:
-// that query's PENDING/RUNNING guard is the terminal-state guard that stops a
-// replayed callback from re-posting a finished action, and it must stay.
-// A retry is an explicit operator decision, so it may resurrect FAILED and
-// starts a fresh attempt budget.
+// Manual operator retry keeps the attempt sequence unique for callbacks.
 func (q *Queries) RequeueFailedActionJob(ctx context.Context, arg RequeueFailedActionJobParams) (ActionJob, error) {
 	row := q.db.QueryRow(ctx, requeueFailedActionJob, arg.ID, arg.ScheduledAt)
 	var i ActionJob
@@ -652,6 +748,7 @@ func (q *Queries) RequeueFailedActionJob(ctx context.Context, arg RequeueFailedA
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -663,7 +760,7 @@ SET status       = 'PENDING',
     finished_at  = NULL
 WHERE id = $1
   AND status IN ('PENDING', 'RUNNING')
-RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
 `
 
 type RescheduleActionJobParams struct {
@@ -671,12 +768,8 @@ type RescheduleActionJobParams struct {
 	ScheduledAt pgtype.Timestamptz `json:"scheduled_at"`
 }
 
-// Backoff/jitter path (P3-11): the attempt failed with a retryable class, so
-// the job goes back to PENDING at a future scheduled_at for the next tick.
-// Also serves "run pending now", where the row is already PENDING.
-//
-// Same guard as CompleteActionJob: a SUCCESS/FAILED/CANCELLED job is terminal
-// and must never be pushed back into the queue.
+// Set a queued job's schedule. The scheduler uses the attempt-guarded
+// mutations for claims and callbacks.
 func (q *Queries) RescheduleActionJob(ctx context.Context, arg RescheduleActionJobParams) (ActionJob, error) {
 	row := q.db.QueryRow(ctx, rescheduleActionJob, arg.ID, arg.ScheduledAt)
 	var i ActionJob
@@ -694,6 +787,50 @@ func (q *Queries) RescheduleActionJob(ctx context.Context, arg RescheduleActionJ
 		&i.Error,
 		&i.CreatedAt,
 		&i.TemplateID,
+		&i.DispatchedAt,
+	)
+	return i, err
+}
+
+const rescheduleActionJobBeforeDispatch = `-- name: RescheduleActionJobBeforeDispatch :one
+UPDATE action_job
+SET status        = 'PENDING',
+    scheduled_at  = $1,
+    started_at    = NULL,
+    dispatched_at = NULL,
+    finished_at   = NULL,
+    attempts      = attempts - 1
+WHERE id = $2
+  AND attempts = $3
+  AND status = 'RUNNING'
+RETURNING id, type, target_id, account_id, worker_id, status, scheduled_at, started_at, finished_at, attempts, error, created_at, template_id, dispatched_at
+`
+
+type RescheduleActionJobBeforeDispatchParams struct {
+	ScheduledAt pgtype.Timestamptz `json:"scheduled_at"`
+	ID          pgtype.UUID        `json:"id"`
+	Attempt     int32              `json:"attempt"`
+}
+
+// Undo a claim only if the caller knows this attempt was never delivered.
+func (q *Queries) RescheduleActionJobBeforeDispatch(ctx context.Context, arg RescheduleActionJobBeforeDispatchParams) (ActionJob, error) {
+	row := q.db.QueryRow(ctx, rescheduleActionJobBeforeDispatch, arg.ScheduledAt, arg.ID, arg.Attempt)
+	var i ActionJob
+	err := row.Scan(
+		&i.ID,
+		&i.Type,
+		&i.TargetID,
+		&i.AccountID,
+		&i.WorkerID,
+		&i.Status,
+		&i.ScheduledAt,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.Attempts,
+		&i.Error,
+		&i.CreatedAt,
+		&i.TemplateID,
+		&i.DispatchedAt,
 	)
 	return i, err
 }
@@ -741,17 +878,19 @@ func (q *Queries) SetPendingActionJobsScheduledAt(ctx context.Context, scheduled
 
 const sweepStaleRunningJobs = `-- name: SweepStaleRunningJobs :execrows
 UPDATE action_job
-SET status       = 'PENDING',
-    scheduled_at = now()
-WHERE status     = 'RUNNING'
-  AND started_at < now() - make_interval(mins => $1::int)
+SET status       = CASE WHEN dispatched_at IS NULL THEN 'PENDING'::job_status
+                        ELSE 'FAILED'::job_status END,
+    scheduled_at = CASE WHEN dispatched_at IS NULL THEN now() ELSE scheduled_at END,
+    attempts     = CASE WHEN dispatched_at IS NULL THEN attempts - 1 ELSE attempts END,
+    finished_at  = CASE WHEN dispatched_at IS NULL THEN NULL ELSE now() END,
+    error        = CASE WHEN dispatched_at IS NULL THEN NULL
+                        ELSE 'Worker did not report a verdict; verify the action before retrying' END
+WHERE status = 'RUNNING'
+  AND COALESCE(dispatched_at, started_at) < now() - make_interval(mins => $1::int)
 `
 
-// One lost callback (OOM-killed worker, container evicted mid-action) leaves a
-// job RUNNING forever: ClaimNextActionJob only selects PENDING, and Retry only
-// accepts FAILED, so the queue shows it stuck in "Verifying" with no way out.
-// Requeue it; the attempt counter is already bumped, so the existing
-// max-attempts ceiling in the scheduler bounds how often this can fire.
+// An unsent claim can be retried for free. If dispatch may have reached
+// the worker, surface the unknown outcome without re-posting automatically.
 func (q *Queries) SweepStaleRunningJobs(ctx context.Context, dollar_1 int32) (int64, error) {
 	result, err := q.db.Exec(ctx, sweepStaleRunningJobs, dollar_1)
 	if err != nil {

@@ -85,7 +85,8 @@ func (p *PoolDispatch) Acquire(ctx context.Context, job domain.ActionJob, acc do
 	}
 	log := p.log()
 
-	locked, err := p.Lock.AcquireAccount(ctx, acc.ID, job.ID, p.LockTTL)
+	owner := dispatchAttempt{job.ID, job.Attempts}.owner()
+	locked, err := p.Lock.AcquireAccount(ctx, acc.ID, owner, p.LockTTL)
 	if err != nil {
 		return domain.Worker{}, nil, fmt.Errorf("account lock: %w", err)
 	}
@@ -93,7 +94,7 @@ func (p *PoolDispatch) Acquire(ctx context.Context, job domain.ActionJob, acc do
 		return domain.Worker{}, nil, domain.ErrConflict
 	}
 	release := func() {
-		if err := p.Lock.ReleaseAccount(context.WithoutCancel(ctx), acc.ID, job.ID); err != nil {
+		if err := p.Lock.ReleaseAccount(context.WithoutCancel(ctx), acc.ID, owner); err != nil {
 			log.Warn("pool: release account lock failed", "accountId", acc.ID, "err", err)
 		}
 	}
@@ -142,13 +143,13 @@ func (p *PoolDispatch) Acquire(ctx context.Context, job domain.ActionJob, acc do
 	// pinned to its affinity worker: falling through would present a new IP on
 	// every job. With its own residential proxy the IP travels with the account
 	// and any free worker is equivalent.
-	worker, err := p.Slots.AcquireWorkerSlot(ctx, acc.ID, candidates, port.SlotAction, proxy != nil, p.SlotTTL)
+	worker, err := p.Slots.AcquireWorkerSlot(ctx, acc.ID, candidates, port.SlotAction, proxy != nil, p.SlotTTL, owner)
 	if err != nil {
 		release()
 		return domain.Worker{}, nil, err
 	}
 	slotRelease := func() {
-		if err := p.Slots.ReleaseWorkerSlot(context.WithoutCancel(ctx), worker.ID, acc.ID); err != nil {
+		if err := p.Slots.ReleaseWorkerSlot(context.WithoutCancel(ctx), worker.ID, acc.ID, owner); err != nil {
 			log.Warn("pool: release worker slot failed", "workerId", worker.ID, "err", err)
 		}
 	}
@@ -166,8 +167,11 @@ func (p *PoolDispatch) Acquire(ctx context.Context, job domain.ActionJob, acc do
 // Push sends the action over HTTPS. A failure releases nothing itself; the
 // caller owns the release func and calls it on the error branch.
 func (p *PoolDispatch) Push(ctx context.Context, worker domain.Worker, req port.ExecuteActionRequest) error {
+	if p == nil || p.RPC == nil {
+		return fmt.Errorf("%w: worker RPC not configured", port.ErrActionNotDispatched)
+	}
 	if worker.EndpointURL == nil || *worker.EndpointURL == "" {
-		return fmt.Errorf("%w: worker %s has no endpoint url", domain.ErrUnavailable, worker.Name)
+		return fmt.Errorf("%w: %w: worker %s has no endpoint url", port.ErrActionNotDispatched, domain.ErrUnavailable, worker.Name)
 	}
 	if err := p.RPC.ExecuteAction(ctx, *worker.EndpointURL, req); err != nil {
 		return fmt.Errorf("push action to %s: %w", worker.Name, err)

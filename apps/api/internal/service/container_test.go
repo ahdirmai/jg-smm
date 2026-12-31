@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -272,15 +273,18 @@ func (s *fakeProvisionLogStore) ListByWorker(_ context.Context, workerID string,
 // clearRPC records which endpoints were asked to drop every browser.
 type clearRPC struct {
 	fakeRPC
-	cleared []string
-	failOn  string
+	clearedMu sync.Mutex
+	cleared   []string
+	failOn    string
 }
 
 func (c *clearRPC) ClearAuth(_ context.Context, endpointURL, accountID string) error {
 	if endpointURL == c.failOn {
 		return errors.New("dial tcp: no such host")
 	}
+	c.clearedMu.Lock()
 	c.cleared = append(c.cleared, endpointURL+"#"+accountID)
+	c.clearedMu.Unlock()
 	return nil
 }
 
@@ -301,7 +305,8 @@ func TestClearSessionsAsksEveryPoolWorker(t *testing.T) {
 	if len(res.Cleared) != 2 {
 		t.Fatalf("cleared %v, want both pool workers", res.Cleared)
 	}
-	if len(rpc.cleared) != 2 || rpc.cleared[0] != ep1+"#" || rpc.cleared[1] != ep2+"#" {
+	slices.Sort(rpc.cleared)
+	if !slices.Equal(rpc.cleared, []string{ep1 + "#", ep2 + "#"}) {
 		t.Fatalf("clear must be called with an empty account id: %v", rpc.cleared)
 	}
 }
@@ -310,11 +315,11 @@ func TestClearSessionsAsksEveryPoolWorker(t *testing.T) {
 // them makes every cleared worker look busy until a TTL expires.
 type sweepSlots struct{ cleared int }
 
-func (s *sweepSlots) AcquireWorkerSlot(context.Context, string, []domain.Worker, port.SlotKind, bool, time.Duration) (domain.Worker, error) {
+func (s *sweepSlots) AcquireWorkerSlot(context.Context, string, []domain.Worker, port.SlotKind, bool, time.Duration, ...string) (domain.Worker, error) {
 	return domain.Worker{}, domain.ErrUnavailable
 }
-func (s *sweepSlots) ReleaseWorkerSlot(context.Context, string, string) error { return nil }
-func (s *sweepSlots) ClearWorkerSlot(context.Context, string) error           { return nil }
+func (s *sweepSlots) ReleaseWorkerSlot(context.Context, string, string, ...string) error { return nil }
+func (s *sweepSlots) ClearWorkerSlot(context.Context, string) error                      { return nil }
 func (s *sweepSlots) ClearAllWorkerSlots(context.Context) (int, error) {
 	s.cleared++
 	return 3, nil

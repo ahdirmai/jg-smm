@@ -30,10 +30,15 @@ func TestRetryRequeuesFailedJob(t *testing.T) {
 	store.completed = []completedJob{{id: "job-1", status: domain.JobStatusFailed}}
 
 	svc := newRetryService(store, now)
+	var nudges int
+	svc.SetQueueChangedHook(func() { nudges++ })
 	if _, err := svc.Retry(context.Background(), "job-1"); err != nil {
 		t.Fatalf("Retry: %v", err)
 	}
 
+	if nudges != 1 {
+		t.Fatalf("manual retry issued %d nudges, want 1", nudges)
+	}
 	if len(store.rescheduled) != 1 {
 		t.Fatalf("rescheduled %d jobs, want 1", len(store.rescheduled))
 	}
@@ -93,9 +98,15 @@ func TestRunPendingNowPullsWholeQueueForward(t *testing.T) {
 		{ID: "job-2", Status: domain.JobStatusPending, ScheduledAt: now.Add(9 * time.Minute)},
 	}
 
-	n, err := newRetryService(store, now).RunPendingNow(context.Background())
+	svc := newRetryService(store, now)
+	var nudges int
+	svc.SetQueueChangedHook(func() { nudges++ })
+	n, err := svc.RunPendingNow(context.Background())
 	if err != nil {
 		t.Fatalf("RunPendingNow: %v", err)
+	}
+	if nudges != 1 {
+		t.Fatalf("run pending issued %d nudges, want 1", nudges)
 	}
 	if n != 2 {
 		t.Fatalf("moved %d jobs, want 2", n)

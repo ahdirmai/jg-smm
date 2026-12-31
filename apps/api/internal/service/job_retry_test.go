@@ -62,6 +62,35 @@ func (f *fakeActionStore) UpsertActionLog(_ context.Context, l domain.ActionLog)
 	return l, nil
 }
 
+func (f *fakeActionStore) RecordActionAttempt(ctx context.Context, l domain.ActionLog, status domain.JobStatus, retryAt *time.Time, jobError *string) error {
+	if prev, ok := f.logByAttempt[attemptKey(l.ActionJobID, l.Attempt)]; ok && (prev.Status != domain.AttemptRunning || l.Status == domain.AttemptRunning) {
+		return domain.ErrNotFound
+	}
+	if _, err := f.UpsertActionLog(ctx, l); err != nil {
+		return err
+	}
+	switch status {
+	case domain.JobStatusRunning:
+		return nil
+	case domain.JobStatusPending:
+		_, err := f.RescheduleActionJob(ctx, l.ActionJobID, *retryAt)
+		return err
+	default:
+		_, err := f.CompleteActionJob(ctx, l.ActionJobID, status, jobError)
+		return err
+	}
+}
+
+func (f *fakeActionStore) RescheduleActionJobBeforeDispatch(ctx context.Context, id string, attempt int, at time.Time) (domain.ActionJob, error) {
+	for i := range f.pending {
+		if f.pending[i].ID == id && f.pending[i].Status == domain.JobStatusRunning && f.pending[i].Attempts == attempt {
+			f.pending[i].Attempts--
+			return f.RescheduleActionJob(ctx, id, at)
+		}
+	}
+	return domain.ActionJob{}, domain.ErrNotFound
+}
+
 func (f *fakeActionStore) GetActionJob(_ context.Context, id string) (domain.ActionJob, error) {
 	for _, j := range f.pending {
 		if j.ID == id {
@@ -113,7 +142,7 @@ func (f *fakeActionStore) RescheduleActionJob(_ context.Context, id string, at t
 }
 
 // RequeueFailedActionJob mirrors the manual-retry SQL: only a FAILED row moves,
-// and it gets a fresh attempt budget.
+// and it keeps existing attempt numbers.
 func (f *fakeActionStore) RequeueFailedActionJob(_ context.Context, id string, at time.Time) (domain.ActionJob, error) {
 	for i := range f.completed {
 		if f.completed[i].id == id && f.completed[i].status == domain.JobStatusFailed {
@@ -124,15 +153,15 @@ func (f *fakeActionStore) RequeueFailedActionJob(_ context.Context, id string, a
 	return domain.ActionJob{}, domain.ErrNotFound
 }
 
-// AssignActionJobWorker mirrors the SQL's post-dispatch attribution.
-func (f *fakeActionStore) AssignActionJobWorker(_ context.Context, id, workerID string) error {
+// MarkActionJobDispatched mirrors the SQL claim guard.
+func (f *fakeActionStore) MarkActionJobDispatched(_ context.Context, id string, attempt int, workerID string) error {
 	for i := range f.pending {
-		if f.pending[i].ID == id {
+		if f.pending[i].ID == id && f.pending[i].Status == domain.JobStatusRunning && f.pending[i].Attempts == attempt {
 			f.pending[i].WorkerID = workerID
 			return nil
 		}
 	}
-	return nil
+	return domain.ErrNotFound
 }
 
 // SetActionJobTemplate mirrors the SQL's post-claim write of the variant id.
@@ -507,9 +536,11 @@ func TestRecordAttemptIdempotentReplay(t *testing.T) {
 	store := newFakeActionStore()
 	svc := newRetryTestService(store)
 	ctx := context.Background()
+	released := 0
+	svc.SetJobDoneHook(func(string, int, bool) { released++ })
 
 	// Running first (no verdict yet), then the terminal success on the same key.
-	for _, status := range []domain.AttemptStatus{domain.AttemptRunning, domain.AttemptSuccess} {
+	for _, status := range []domain.AttemptStatus{domain.AttemptRunning, domain.AttemptSuccess, domain.AttemptSuccess, domain.AttemptRunning} {
 		if err := svc.RecordAttempt(ctx, AttemptRecord{
 			AttemptID:    "job-idem:1",
 			Status:       status,
@@ -517,6 +548,9 @@ func TestRecordAttemptIdempotentReplay(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("record %q: %v", status, err)
 		}
+	}
+	if released != 1 {
+		t.Fatalf("duplicate verdicts released the lease %d times, want 1", released)
 	}
 	if len(store.logs) != 2 {
 		t.Fatalf("expected 2 upsert calls (running + terminal on one row), got %d", len(store.logs))
@@ -591,11 +625,16 @@ func TestRecordAttemptNeverThrows(t *testing.T) {
 	store := &erroringActionStore{fakeActionStore: newFakeActionStore()}
 	svc := NewJobService(nil, nil, nil, store, fixedClock{t: time.Unix(1_000_000, 0).UTC()}, nil, nil, nil)
 
+	released := 0
+	svc.SetJobDoneHook(func(string, int, bool) { released++ })
 	if err := svc.RecordAttempt(context.Background(), AttemptRecord{
 		AttemptID: "job-c:1",
 		Status:    domain.AttemptSuccess,
 	}); err == nil {
 		t.Fatal("a store error must surface, not be swallowed")
+	}
+	if released != 1 {
+		t.Fatalf("terminal callback store failure must release its lease, got %d releases", released)
 	}
 }
 
@@ -605,8 +644,8 @@ type erroringActionStore struct {
 	*fakeActionStore
 }
 
-func (e *erroringActionStore) UpsertActionLog(_ context.Context, l domain.ActionLog) (domain.ActionLog, error) {
-	return domain.ActionLog{}, errors.New("store is down")
+func (e *erroringActionStore) RecordActionAttempt(context.Context, domain.ActionLog, domain.JobStatus, *time.Time, *string) error {
+	return errors.New("store is down")
 }
 
 // --- M-2: the template id lands on the attempt row -------------------------
@@ -657,5 +696,29 @@ func TestRecordAttemptWithoutTemplateIDLeavesItEmpty(t *testing.T) {
 	}
 	if log.TemplateID != "" {
 		t.Fatalf("an absent variant must stay empty, got %q", log.TemplateID)
+	}
+}
+
+func TestRecordAttemptUnconfirmedCommentKeepsPacing(t *testing.T) {
+	store := newFakeActionStore()
+	svc := newRetryTestService(store)
+	calls := 0
+	svc.SetJobDoneHook(func(_ string, _ int, releaseGates bool) {
+		calls++
+		if releaseGates {
+			t.Fatal("unconfirmed comment must retain pacing and cooldown")
+		}
+	})
+	err := svc.RecordAttempt(context.Background(), AttemptRecord{
+		AttemptID: "job-uncertain:1", Status: domain.AttemptFailed,
+		Error: strPtr("timeout: " + unconfirmedCommentError),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || len(store.rescheduled) != 0 || len(store.completed) != 1 ||
+		store.completed[0].status != domain.JobStatusFailed || store.logs[0].ErrorClass != string(domain.ErrorClassUnknown) {
+		t.Fatalf("unexpected unconfirmed verdict: calls=%d logs=%+v terminal=%+v retry=%+v",
+			calls, store.logs, store.completed, store.rescheduled)
 	}
 }

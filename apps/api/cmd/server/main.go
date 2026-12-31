@@ -552,6 +552,7 @@ func main() {
 			// The scheduler owns the pool leases it hands out; the callback path
 			// releases them when a verdict is terminal.
 			jobSvc.SetJobDoneHook(actionSched.ReleaseJob)
+			actionSvc.SetQueueChangedHook(actionSched.Nudge)
 			go actionSched.Run(ctx, time.Duration(cfg.ActionIntervalSeconds)*time.Second)
 		}
 

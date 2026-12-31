@@ -75,9 +75,10 @@ type schedCooldown struct {
 	// isolate Gate 3 from Gate 1.
 	denyPace  bool
 	paceCalls int
+	released  []string
 }
 
-func (c *schedCooldown) Acquire(_ context.Context, accountID, targetKey string, window time.Duration) (bool, error) {
+func (c *schedCooldown) Acquire(_ context.Context, accountID, targetKey, owner string, window time.Duration) (bool, error) {
 	c.calls++
 	if targetKey == accountPaceKey {
 		c.paceCalls++
@@ -89,6 +90,11 @@ func (c *schedCooldown) Acquire(_ context.Context, accountID, targetKey string, 
 		return false, c.err
 	}
 	return c.allow, nil
+}
+
+func (c *schedCooldown) Release(_ context.Context, accountID, targetKey, owner string) error {
+	c.released = append(c.released, targetKey)
+	return nil
 }
 
 type schedLimits struct {
@@ -412,15 +418,18 @@ func TestActionSchedulerTransportFailureRequeues(t *testing.T) {
 	store := newFakeActionStore()
 	cd := &schedCooldown{allow: true}
 	lm := &schedLimits{allow: true}
-	tr := &schedTransport{err: errors.New("connection refused")}
+	tr := &schedTransport{err: port.ErrActionNotDispatched}
 	s := newSched(t, store, cd, lm, tr, nil)
 	seedPending(store, "job-t")
 
 	if err := s.Tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)
 	}
-	if len(store.rescheduled) != 1 {
-		t.Fatalf("an undelivered job must be requeued, got %d", len(store.rescheduled))
+	if len(store.rescheduled) != 1 || store.pending[0].Attempts != 0 {
+		t.Fatalf("an undelivered job should spend no attempt: %+v", store.pending[0])
+	}
+	if len(cd.released) != 1 || cd.released[0] != "https://instagram.com/p/x" {
+		t.Fatalf("undelivered job retained its cooldown: %+v", cd.released)
 	}
 }
 
@@ -1038,7 +1047,7 @@ func TestActionSchedulerCapsBatchQueueToMaxInFlight(t *testing.T) {
 				store.pending[i].Status = domain.JobStatusSuccess
 			}
 		}
-		s.ReleaseJob(jobID)
+		s.ReleaseJob(jobID, 1, false)
 	}
 
 	// Tick 1: exactly 3 jobs dispatched, 3 stay PENDING untouched (not rescheduled).
@@ -1081,5 +1090,118 @@ func TestActionSchedulerCapsBatchQueueToMaxInFlight(t *testing.T) {
 	}
 	if len(store.rescheduled) != 0 {
 		t.Fatalf("expected 0 reschedules across clean 3-at-a-time drain, got %d", len(store.rescheduled))
+	}
+}
+
+type actionCallbackRPC struct {
+	port.WorkerRPC
+	execute func(context.Context, port.ExecuteActionRequest) error
+}
+
+func (r actionCallbackRPC) ExecuteAction(ctx context.Context, _ string, req port.ExecuteActionRequest) error {
+	return r.execute(ctx, req)
+}
+
+func TestActionSchedulerFastCallbackDuringPush(t *testing.T) {
+	ctx := context.Background()
+	store := &noSweepActionStore{fakeActionStore: newFakeActionStore()}
+	pool, lock, slots, _ := poolFixture(t, 1, nil)
+	clock := time.Unix(2_000_000, 0).UTC()
+	s := NewActionScheduler(store, multiSchedAccounts{platform: domain.PlatformInstagram},
+		&schedTargets{url: "https://instagram.com/p/x"}, nil, nil, nil, nil, nil, nil,
+		ActionSchedulerConfig{Pool: pool, MaxInFlight: 1, Clock: func() time.Time { return clock }})
+	jobs := NewJobService(nil, nil, nil, store, nil, nil, nil, nil).SetJobDoneHook(s.ReleaseJob)
+	seedPending(store.fakeActionStore, "job-fast")
+	pool.RPC = actionCallbackRPC{execute: func(ctx context.Context, req port.ExecuteActionRequest) error {
+		if n := s.inFlightCount(clock); n != 1 {
+			t.Fatalf("expected lease before executing RPC, got %d", n)
+		}
+		s.ReleaseJob(req.JobID, req.Attempt+1, false)
+		if n := s.inFlightCount(clock); n != 1 {
+			t.Fatal("different attempt released live lease")
+		}
+		return jobs.RecordAttempt(ctx, AttemptRecord{
+			AttemptID: attemptKey(req.JobID, req.Attempt), Status: domain.AttemptSuccess,
+		})
+	}}
+	if err := s.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.inFlightCount(clock) != 0 || len(lock.held) != 0 || len(slots.held) != 0 {
+		t.Fatalf("fast callback leaked leases: accounts %v, slots %v", lock.held, slots.held)
+	}
+	select {
+	case <-s.nudges:
+	default:
+		t.Fatal("slot release must nudge the next wave")
+	}
+}
+
+func TestActionSchedulerUncertainPushAwaitsCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		err          error
+		wantInflight int
+		wantAttempts int
+		wantReleases int
+	}{
+		{"refused", port.ErrActionNotDispatched, 0, 0, 2},
+		{"timed out", context.DeadlineExceeded, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := time.Unix(2_000_000, 0).UTC()
+			store := &noSweepActionStore{fakeActionStore: newFakeActionStore()}
+			pool, _, _, rpc := poolFixture(t, 1, nil)
+			rpc.err = tc.err
+			cd := &schedCooldown{allow: true}
+			s := NewActionScheduler(store, multiSchedAccounts{platform: domain.PlatformInstagram},
+				&schedTargets{url: "https://instagram.com/p/x"}, nil, cd, nil, nil, nil, nil,
+				ActionSchedulerConfig{Pool: pool, MaxInFlight: 1, AccountPace: time.Minute, Clock: func() time.Time { return clock }})
+			seedPending(store.fakeActionStore, "job-delay")
+			if err := s.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if n := s.inFlightCount(clock); n != tc.wantInflight {
+				t.Fatalf("in-flight = %d, want %d", n, tc.wantInflight)
+			}
+			if n := store.pending[0].Attempts; n != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", n, tc.wantAttempts)
+			}
+			if n := len(cd.released); n != tc.wantReleases {
+				t.Fatalf("gates released = %d, want %d", n, tc.wantReleases)
+			}
+		})
+	}
+}
+
+func TestActionSchedulerNudgeWakesRun(t *testing.T) {
+	clock := time.Unix(2_000_000, 0).UTC()
+	store := &noSweepActionStore{fakeActionStore: newFakeActionStore()}
+	pool, _, _, _ := poolFixture(t, 1, nil)
+	executed := make(chan struct{}, 1)
+	pool.RPC = actionCallbackRPC{execute: func(context.Context, port.ExecuteActionRequest) error {
+		executed <- struct{}{}
+		return nil
+	}}
+	s := NewActionScheduler(store, multiSchedAccounts{platform: domain.PlatformInstagram},
+		&schedTargets{url: "https://instagram.com/p/x"}, nil, nil, nil, nil, nil, nil,
+		ActionSchedulerConfig{Pool: pool, MaxInFlight: 1, Clock: func() time.Time { return clock }})
+	seedPending(store.fakeActionStore, "job-wake")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	s.Nudge()
+	s.Nudge()
+	if len(s.nudges) != 1 {
+		t.Fatal("simultaneous nudges should be coalesced")
+	}
+	go func() {
+		defer close(done)
+		s.Run(ctx, time.Hour)
+	}()
+	select {
+	case <-executed:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not dispatch after nudge")
 	}
 }

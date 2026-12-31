@@ -158,11 +158,16 @@ const SELECTORS: Partial<Record<Platform, SelectorSet>> = {
       'textarea[aria-label*="komentar" i]',
       'textarea[placeholder*="komentar" i]',
       'textarea[aria-label*="comment" i]',
-      'div[contenteditable="true"][role="textbox"]',
       'textarea[placeholder*="comment" i]',
+      'input[placeholder*="komentar" i]',
+      'input[placeholder*="comment" i]',
+      'input[aria-label*="komentar" i]',
+      'input[aria-label*="comment" i]',
+      'div[contenteditable="true"][role="textbox"]',
+      '[role="dialog"] [contenteditable="true"]',
     ],
     submitButton:
-      'button[type="button"] > div:has-text("Post"), button[type="button"] > div:has-text("Posting"), div[role="button"]:has-text("Post"), div[role="button"]:has-text("Posting")',
+      'button:has-text("Post"), button:has-text("Kirim"), div[role="button"]:has-text("Post"), div[role="button"]:has-text("Kirim")',
   },
   threads: {
     // The permalink post view keeps the whole home feed mounted behind it, so

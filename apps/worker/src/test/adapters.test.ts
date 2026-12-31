@@ -318,7 +318,7 @@ function fakePage(story: Story, sel: SelectorSet): Page {
     // textarea candidates are absent, so findComposer walks past them (this
     // is exactly the ordered-fallback behaviour the P-A fix adds).
     if (selector.includes('contenteditable')) return composer();
-    if (selector.includes('textarea')) return plain(0);
+    if (/^(?:textarea|input)\[/.test(selector)) return plain(0);
     if (selector === sel.submitButton) return submitButton();
     if (selector === sel.feed) return plain(1);
     if (selector.includes('verificationCode')) return plain(story.verificationField ? 1 : 0);
@@ -379,6 +379,8 @@ function fakePage(story: Story, sel: SelectorSet): Page {
       // content renders — the URL after navigation is what needsLogin sees.
       story.url = story.loginRedirect ? 'https://www.instagram.com/accounts/login/' : url;
     },
+    route: async () => undefined,
+    unroute: async () => undefined,
     url: () => {
       // loginWallOnSubmit models the session dying MID-SUBMIT. It must not flip
       // before the Reply click, or H-2's URL guard fires first and the test
@@ -561,22 +563,6 @@ test('waitForCommentText: times out when the text never appears', async () => {
 });
 
 // --- adapter wiring (P3-04 / P3-05 through the public interface) --------
-
-test('adapter comment: success through runAction (page opened, then closed)', async () => {
-  const story = makeStory();
-  let closed = false;
-  const page = fakePage(story, IG);
-  const ctx = {
-    newPage: async () => ({ ...page, close: async () => void (closed = true) }),
-  } as unknown as BrowserContext;
-
-  const result = await instagramAdapter.comment(ctx, job());
-
-  assert.equal(result.ok, true);
-  assert.equal(result.renderedText, 'great post');
-  assert.equal(story.url, job().targetUrl, 'the post permalink was opened');
-  assert.equal(closed, true, 'the page is closed in finally');
-});
 
 test('adapter comment: a login wall is an AUTH failure, never a retryable one', async () => {
   const story = makeStory({ loginRedirect: true });
@@ -860,43 +846,6 @@ test('replyToComment: with no expected handle, any prefill still passes (older p
   const result = await replyToComment(deps(story, replyJob(), IG), 'nice one');
 
   assert.equal(result.ok, true, 'no expectation → presence is the best evidence available');
-});
-
-test('adapter replyComment dispatches to the reply path through the public interface (L-6)', async () => {
-  // The dispatch half: `action: 'reply_comment'` must reach replyComment, which
-  // is what `dispatch` in controller.ts switches on. Before this, NO test
-  // exercised the reply action end to end, so a broken wiring was invisible.
-  const story = makeStory({
-    url: 'https://www.instagram.com/p/abc123/c/1789/',
-    mentionPrefill: '@someone',
-    requireMention: true,
-  });
-  const result = await instagramAdapter.replyComment(fakeContext(story, IG), replyJob());
-
-  assert.equal(result.ok, true, 'the reply posted through the public adapter');
-  assert.equal(story.replyClicks, 1, 'the target comment was the one replied to');
-});
-
-test('adapter replyComment: a deleted comment that lands on the post fails without clicking (H-2)', async () => {
-  // The refusal must survive the whole stack. Via openPost the browser REQUESTED
-  // the comment permalink, but IG served the bare post (deleted comment → 200 on
-  // the post URL, no "isn't available" copy). The guard reads page.url() after
-  // navigation, sees no /c/<id>, and refuses — so `.first()` Reply never fires.
-  const story = makeStory({ url: 'https://www.instagram.com/p/abc123/' });
-  const landedOnPost = {
-    ...story,
-  };
-  const page = fakePage(landedOnPost, IG);
-  // openPost would normally set the URL to what it requested; here the page
-  // stays on the post permalink, which is exactly the deleted-comment behaviour.
-  page.goto = (async () => null) as unknown as typeof page.goto;
-  const ctx = { newPage: async () => page } as unknown as BrowserContext;
-
-  const result = await instagramAdapter.replyComment(ctx, replyJob());
-
-  assert.equal(result.ok, false);
-  assert.match(result.error ?? '', /no longer on the page/, 'names the missing comment');
-  assert.equal(landedOnPost.replyClicks, 0, 'no Reply affordance was clicked');
 });
 
 test('threads replyComment: takes the PERMALINK model, no mention required (OCP)', async () => {

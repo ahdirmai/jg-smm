@@ -3,7 +3,12 @@ package port
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
+
+// ErrActionNotDispatched marks a transport error known to precede worker
+// acceptance. Other transport errors may have lost the acknowledgment.
+var ErrActionNotDispatched = errors.New("action was not dispatched")
 
 // WorkerRPC is the push transport to a stateless worker (boxd microVM).
 //

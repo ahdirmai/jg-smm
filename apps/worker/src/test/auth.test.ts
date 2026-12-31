@@ -405,14 +405,15 @@ test('a CAPTCHA that proceeds to email OTP stays parked for the code', async () 
 });
 
 test('an interrupted old login does not close the replacement browser', async () => {
-  const old = fakeBrowser({ cookies: [], verificationField: false });
+  const old = fakeBrowser({ cookies: [], verificationField: false, url: 'about:blank' });
   const replacement = fakeBrowser({ cookies: [], verificationField: true });
   old.ctx.pages()[0]!.goto = async () => {
     authContexts.set('restarted-login', replacement.ctx);
     throw new Error('old navigation interrupted');
   };
   try {
-    await runLogin('restarted-login', 'instagram', { browser: async () => old.browser });
+    const result = await runLogin('restarted-login', 'instagram', { browser: async () => old.browser });
+    assert.equal(result.reason, 'navigation failed: old navigation interrupted');
     assert.equal(authContexts.get('restarted-login'), replacement.ctx);
   } finally {
     clearAuthContext('restarted-login');

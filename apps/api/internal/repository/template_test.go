@@ -126,7 +126,7 @@ func TestTemplatePickDedupe(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-tpl-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-tpl-"+p2Suffix(t))
 	targetA := p3SeedTarget(t, pool, "tgt-tpl-a-"+p2Suffix(t))
 	targetB := p3SeedTarget(t, pool, "tgt-tpl-b-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-tpl-"+p2Suffix(t))
@@ -255,7 +255,7 @@ func TestTemplateDedupeSeesDispatchRecordedVariant(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t)
 
-	accountID := p2SeedAccount(t, pool, "act-tpl2-"+p2Suffix(t))
+	accountID := p3SeedAccount(t, pool, "act-tpl2-"+p2Suffix(t))
 	target := p3SeedTarget(t, pool, "tgt-tpl2-"+p2Suffix(t))
 	workerID := p3SeedWorker(t, pool, "wrk-tpl2-"+p2Suffix(t))
 

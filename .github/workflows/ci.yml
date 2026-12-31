@@ -54,11 +54,13 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Test
-        run: pnpm test
-
       - name: Install Playwright Chromium (worker tests & prototype verifier)
         run: pnpm --filter @smm/worker exec playwright install --with-deps chromium
+
+      - name: Test
+        env:
+          SMM_REQUIRE_PLAYWRIGHT: '1'
+        run: pnpm test
 
       - name: Prototype verify (real-browser, 19 pages)
         run: |

@@ -64,11 +64,19 @@ func New(secret string) *Client {
 	}
 }
 
+const executeActionPath = "/internal/execute-action"
+
 // ExecuteAction pushes one action. The worker answers 202 on acceptance and
 // reports the verdict through /internal/action-callback, so a 202 here is not a
 // result — it is a promise the callback will carry.
 func (c *Client) ExecuteAction(ctx context.Context, endpointURL string, req port.ExecuteActionRequest) error {
-	return c.post(ctx, endpointURL, "/internal/execute-action", req)
+	err := c.post(ctx, endpointURL, executeActionPath, req)
+	var dialErr *net.OpError
+	if errors.Is(err, domain.ErrValidation) || errors.Is(err, domain.ErrConflict) ||
+		errors.Is(err, domain.ErrUnauthorized) || (errors.As(err, &dialErr) && dialErr.Op == "dial") {
+		return fmt.Errorf("%w: %w", port.ErrActionNotDispatched, err)
+	}
+	return err
 }
 
 // StartLogin opens the headful login context on the worker's display.
@@ -140,33 +148,39 @@ func (c *Client) BusyAccount(ctx context.Context, endpointURL string) (string, e
 // The body is never logged, at any level: every payload here carries either a
 // password, a session cookie, or both.
 func (c *Client) post(ctx context.Context, endpointURL, path string, body any) error {
+	beforeSend := func(err error) error {
+		if path == executeActionPath {
+			return fmt.Errorf("%w: %w", port.ErrActionNotDispatched, err)
+		}
+		return err
+	}
 	if c.secret == "" {
-		return fmt.Errorf("%w: internal secret is not configured", domain.ErrUnavailable)
+		return beforeSend(fmt.Errorf("%w: internal secret is not configured", domain.ErrUnavailable))
 	}
 	if endpointURL == "" {
-		return fmt.Errorf("%w: worker has no endpoint url", domain.ErrUnavailable)
+		return beforeSend(fmt.Errorf("%w: worker has no endpoint url", domain.ErrUnavailable))
 	}
 	var payload io.Reader
 	if body != nil {
 		enc, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("workerrpc: marshal %s: %w", path, err)
+			return beforeSend(fmt.Errorf("workerrpc: marshal %s: %w", path, err))
 		}
 		payload = bytes.NewReader(enc)
 	}
 	url := strings.TrimRight(endpointURL, "/") + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, payload)
 	if err != nil {
-		return fmt.Errorf("workerrpc: build %s: %w", path, err)
+		return beforeSend(fmt.Errorf("workerrpc: build %s: %w", path, err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(SecretHeader, c.secret)
 
 	res, err := c.http.Do(req)
 	if err != nil {
-		// Network failure IS retryable: the VM may still be waking, or the
-		// request landed on a machine that slept a heartbeat early.
-		return fmt.Errorf("%w: %s: %v", domain.ErrUnavailable, path, err)
+		// A network error can also mean the worker accepted the action and
+		// the response was lost. Preserve the underlying transport error.
+		return fmt.Errorf("%w: %s: %w", domain.ErrUnavailable, path, err)
 	}
 	defer func() {
 		// Drain so the connection can be reused; the body itself is ignored.

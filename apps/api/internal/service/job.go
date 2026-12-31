@@ -65,7 +65,7 @@ type JobService struct {
 	blobs port.RawStorage
 	// onJobDone releases the pool leases (account lock + worker slot) a pushed
 	// job held. Optional: nil in legacy mode.
-	onJobDone func(jobID string)
+	onJobDone func(jobID string, attempt int, releaseGates bool)
 	// pool is the stateless dispatcher, used by RecordAuthOutcome to release an
 	// interactive session's leases when the login settles. Optional.
 	pool *PoolDispatch
@@ -83,7 +83,7 @@ type PoolJobDeps struct {
 	// Blobs is optional: without it a screenshot stays a bare file name.
 	Blobs port.RawStorage
 	// OnJobDone runs when an attempt is terminal (never for RUNNING).
-	OnJobDone func(jobID string)
+	OnJobDone func(jobID string, attempt int, releaseGates bool)
 	// Pool is the dispatcher, so a finished login can hand its worker back
 	// (SQL lease + Redis slot) and clear the browser it left behind.
 	Pool *PoolDispatch
@@ -92,7 +92,7 @@ type PoolJobDeps struct {
 // SetJobDoneHook installs the lease-release hook once the scheduler exists.
 // Separate from WithPool because the callback path must be wired even when no
 // scheduler runs in this process.
-func (s *JobService) SetJobDoneHook(fn func(jobID string)) *JobService {
+func (s *JobService) SetJobDoneHook(fn func(jobID string, attempt int, releaseGates bool)) *JobService {
 	s.onJobDone = fn
 	return s
 }
@@ -209,6 +209,9 @@ func ClassifyAttempt(status domain.AttemptStatus, errMsg string) domain.ErrorCla
 	if status != domain.AttemptFailed && status != domain.AttemptRetry {
 		return ""
 	}
+	if isUnconfirmedComment(errMsg) {
+		return domain.ErrorClassUnknown
+	}
 	return domain.ClassifyActionError(errMsg)
 }
 
@@ -218,9 +221,8 @@ func ClassifyAttempt(status domain.AttemptStatus, errMsg string) domain.ErrorCla
 // the retry policy. Never throws: a malformed callback is a 400, a store
 // failure is a 500 the worker's own 3x callback retry can ride over.
 //
-// Idempotency: the (action_job_id, attempt) pair is UNIQUE, so the RUNNING
-// report and the terminal verdict are one row no matter how many times the
-// callback is replayed — the Idempotency-Key of this endpoint IS that pair.
+// The store atomically records the first verdict and applies it to the current
+// dispatch. A stale callback or replay is acknowledged without side effects.
 func (s *JobService) RecordAttempt(ctx context.Context, r AttemptRecord) error {
 	if !r.Status.Valid() {
 		return fmt.Errorf("%w: invalid attempt status %q", domain.ErrValidation, r.Status)
@@ -245,14 +247,14 @@ func (s *JobService) RecordAttempt(ctx context.Context, r AttemptRecord) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", domain.ErrValidation, err)
 	}
-	// The verdict is written first: even the retry decision below reads from the
-	// log, and a crash between the upsert and the reschedule leaves a FAILED
-	// row, not a lost one.
-	// The stateless worker sends its NAME in workerId (it is also the live-view
-	// ticket identity), while action_log.worker_id is a UUID FK. Resolve the name
-	// here so the verdict joins to the worker row; a UUID from the legacy path is
-	// already valid. Fall back to the job's recorded worker when the name lookup
-	// fails (e.g. a worker row removed after the job was claimed).
+	releaseLease := r.Status != domain.AttemptRunning
+	releaseGates := false
+	defer func() {
+		if releaseLease && s.onJobDone != nil {
+			s.onJobDone(jobID, attempt, releaseGates)
+		}
+	}()
+	// Pooled workers send their name; the log uses the worker's UUID.
 	workerID := derefStrPtr(r.WorkerID)
 	if workerID != "" {
 		if _, err := uuid.Parse(workerID); err != nil {
@@ -261,11 +263,6 @@ func (s *JobService) RecordAttempt(ctx context.Context, r AttemptRecord) error {
 					workerID = w.ID
 				}
 			}
-		}
-	}
-	if workerID == "" {
-		if job, err := s.actions.GetActionJob(ctx, jobID); err == nil {
-			workerID = job.WorkerID
 		}
 	}
 
@@ -279,50 +276,41 @@ func (s *JobService) RecordAttempt(ctx context.Context, r AttemptRecord) error {
 		RenderedText:    derefStrPtr(r.RenderedText),
 		ResponseExcerpt: derefStrPtr(r.ResponseExcerpt),
 		ErrorClass:      string(r.ErrorClass),
-		ScreenshotURL:   s.storeEvidence(ctx, r),
+		ScreenshotURL:   r.Screenshot,
 		DurationMs:      r.DurationMs,
 	}
-	if _, err := s.actions.UpsertActionLog(ctx, log); err != nil {
+	status, retryAt, jobError := s.attemptDisposition(attempt, r)
+	if err := s.actions.RecordActionAttempt(ctx, log, status, retryAt, jobError); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			// The accepted callback manages the leases through its side effects.
+			releaseLease = false
+			return nil
+		}
 		return fmt.Errorf("persist attempt: %w", err)
 	}
-	// Fan the verdict to dashboards (P4-03): the queue page reads this frame
-	// instead of polling. The frame carries the ids + verdict, not the job
-	// row; the browser refetches the queue (ADR 0010: frame is a signal, the
-	// read is authoritative) so a race between the log and the job row still
-	// converges to the stored truth.
+	releaseGates = (r.Status == domain.AttemptFailed || r.Status == domain.AttemptRetry) &&
+		!isUnconfirmedComment(errorOrEmpty(r.Error))
+
+	s.storeEvidence(ctx, r)
 	s.publishAction(ctx, log)
-	if err := s.applyVerdict(ctx, jobID, attempt, r); err != nil {
-		return err
-	}
-	// P5-02: the verdict is durable, now let it cost or restore the account's
-	// health. Best-effort and last, so a health write failure never turns an
-	// already-recorded callback into a 500 the worker re-sends.
+	// Only the first persisted verdict can update health or rotate a session.
 	s.applyHealth(ctx, jobID, r)
-	// A rotated cookie is only worth storing for a proved-good attempt, and only
-	// after the verdict is durable: a crash in between leaves the old cookie,
-	// which is stale-but-valid rather than lost.
 	if r.Status == domain.AttemptSuccess && len(r.UpdatedSession) > 0 {
 		s.persistSession(ctx, jobID, r)
-	}
-	// Release the pool leases once the job can make no further progress. A
-	// RUNNING report is not terminal: the worker is still working, and freeing
-	// the slot would let a second job land on the same display.
-	if r.Status != domain.AttemptRunning && s.onJobDone != nil {
-		s.onJobDone(jobID)
 	}
 	return nil
 }
 
-// storeEvidence uploads the worker's JPEG and returns the key the log stores.
+// storeEvidence uploads the worker's JPEG after its attempt is recorded.
 //
 // The worker posts bytes rather than writing to a shared volume: on boxd it runs
 // on a microVM with no bucket credentials and a disk that is discarded when the
 // VM sleeps. Uploading here means MinIO never has to be reachable from a worker.
 // A failed upload degrades to the bare file name — evidence is an aid, not the
 // verdict.
-func (s *JobService) storeEvidence(ctx context.Context, r AttemptRecord) string {
+func (s *JobService) storeEvidence(ctx context.Context, r AttemptRecord) {
 	if len(r.ScreenshotBytes) == 0 || s.blobs == nil || r.Screenshot == "" {
-		return r.Screenshot
+		return
 	}
 	// Key inside the screenshots bucket: the bucket is the namespace, so
 	// repeating it here would bury the object one level deeper than readers
@@ -331,9 +319,7 @@ func (s *JobService) storeEvidence(ctx context.Context, r AttemptRecord) string 
 	if _, err := s.blobs.Put(ctx, key, r.ScreenshotBytes); err != nil {
 		s.logger.Warn("action: screenshot upload failed; storing the file name only",
 			"attempt", r.AttemptID, "err", err)
-		return r.Screenshot
 	}
-	return key
 }
 
 // persistSession reseals and stores the cookie a successful action rotated.
@@ -860,65 +846,36 @@ func parseAttemptID(id string) (string, int, error) {
 	if len(parts) != 2 || parts[0] == "" {
 		return "", 0, fmt.Errorf("attempt_id must be \"<jobId>:<attempt>\", got %q", id)
 	}
-	n, err := strconv.Atoi(parts[1])
+	n, err := strconv.ParseInt(parts[1], 10, 32)
 	if err != nil || n <= 0 {
 		return "", 0, fmt.Errorf("attempt number must be a positive integer, got %q", parts[1])
 	}
-	return parts[0], n, nil
+	return parts[0], int(n), nil
 }
 
-// applyVerdict projects a terminal verdict onto the job row and decides the
-// retry. The ActionLog row is already written and is the source of truth; this
-// only keeps the queue listable without a join and returns a retryable job to
-// the pool when the policy allows it.
-//
-// RUNNING is explicitly NOT a verdict: it is the worker announcing it started,
-// so it writes a log row and touches nothing else. Treating it as terminal
-// would complete a job the worker has not finished yet.
-//
-// Retry rule (P3-11): only a class marked Retryable gets another attempt, and
-// only while the attempt budget holds. AUTH and BANNED never retry — the
-// session is gone or the account is locked, and a repeat cannot fix either. A
-// non-retryable failure or a success completes the job immediately.
-func (s *JobService) applyVerdict(ctx context.Context, jobID string, attempt int, r AttemptRecord) error {
-	if r.Status == domain.AttemptRunning {
-		return nil
-	}
-	if r.Status != domain.AttemptFailed && r.Status != domain.AttemptRetry {
-		// SUCCESS or CANCELLED: terminal. Verified is set on the log row; the
-		// job row just needs the projection.
-		status := domain.JobStatusSuccess
-		if r.Status == domain.AttemptCancelled {
-			status = domain.JobStatusCancelled
-		}
-		if _, err := s.actions.CompleteActionJob(ctx, jobID, status, nil); err != nil {
-			return fmt.Errorf("complete job: %w", err)
-		}
-		return nil
-	}
+// The worker uses this reason when a comment submission may have succeeded.
+const unconfirmedCommentError = "comment submission could not be confirmed"
 
-	// A failure decides here whether the job gets another life.
-	if r.ErrorClass.Retryable() && attempt < s.retry.MaxAttempts {
-		backoff := s.retry.Backoff << (attempt - 1)
-		at := s.clock.Now().Add(backoff)
-		if _, err := s.actions.RescheduleActionJob(ctx, jobID, at); err != nil {
-			return fmt.Errorf("reschedule retry: %w", err)
-		}
-		s.logger.Info("action retry scheduled",
-			"jobId", jobID,
-			"attempt", attempt,
-			"errorClass", string(r.ErrorClass),
-			"backoffMs", backoff.Milliseconds(),
-		)
-		return nil
-	}
+func isUnconfirmedComment(errMsg string) bool {
+	return strings.Contains(strings.ToLower(errMsg), unconfirmedCommentError)
+}
 
-	// Budget exhausted or the class is final (AUTH/BANNED/UNKNOWN): the job is
-	// FAILED with the reason preserved on the row for triage.
-	if _, err := s.actions.CompleteActionJob(ctx, jobID, domain.JobStatusFailed, r.Error); err != nil {
-		return fmt.Errorf("fail job: %w", err)
+// attemptDisposition calculates the queue update for the current attempt.
+func (s *JobService) attemptDisposition(attempt int, r AttemptRecord) (domain.JobStatus, *time.Time, *string) {
+	switch r.Status {
+	case domain.AttemptRunning:
+		return domain.JobStatusRunning, nil, nil
+	case domain.AttemptSuccess:
+		return domain.JobStatusSuccess, nil, nil
+	case domain.AttemptCancelled:
+		return domain.JobStatusCancelled, nil, nil
+	default:
+		if r.ErrorClass.Retryable() && attempt < s.retry.MaxAttempts {
+			at := s.clock.Now().Add(s.retry.Backoff << (attempt - 1))
+			return domain.JobStatusPending, &at, nil
+		}
+		return domain.JobStatusFailed, nil, r.Error
 	}
-	return nil
 }
 
 // errorOrEmpty unboxes a pointer-typed error message; nil is the empty string

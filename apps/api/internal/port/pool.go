@@ -47,9 +47,9 @@ type WorkerSlotCoordinator interface {
 	// permits trying workers after the affinity one; false pins the account to
 	// its affinity worker and returns domain.ErrUnavailable if that is busy.
 	// A worker holding a SlotAuthLease is never handed out for SlotAction.
-	AcquireWorkerSlot(ctx context.Context, accountID string, candidates []domain.Worker, kind SlotKind, allowFallback bool, ttl time.Duration) (domain.Worker, error)
-	// ReleaseWorkerSlot frees the worker, only if accountID still holds it.
-	ReleaseWorkerSlot(ctx context.Context, workerID, accountID string) error
+	AcquireWorkerSlot(ctx context.Context, accountID string, candidates []domain.Worker, kind SlotKind, allowFallback bool, ttl time.Duration, token ...string) (domain.Worker, error)
+	// ReleaseWorkerSlot frees the worker, only if accountID and the optional action token still hold it.
+	ReleaseWorkerSlot(ctx context.Context, workerID, accountID string, token ...string) error
 	// ClearWorkerSlot frees the worker regardless of which account holds it.
 	// Only for a caller that has already proved the machine is idle (the worker
 	// reports no busy account): on a serial login machine an owner-scoped
